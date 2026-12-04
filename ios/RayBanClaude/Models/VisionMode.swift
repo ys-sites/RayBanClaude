@@ -128,9 +128,25 @@ struct VisionMode: Identifiable, Codable, Equatable {
         isBuiltIn: true
     )
 
+    /// Thrift store menswear reselling. The prompt shown here is the default; at question time the app
+    /// uses `makeThrift(prompt:)` with the user's cheat sheet, sizes and resale platform from Settings → Thrift.
+    static let thrift = makeThrift(prompt: ThriftSettings().chatPrompt)
+
+    static func makeThrift(prompt: String) -> VisionMode {
+        VisionMode(
+            id: "thrift",
+            name: "Thrift",
+            icon: "tag.fill",
+            color: "#16A34A",
+            systemPrompt: prompt,
+            quickActions: ["Is this worth it?", "Read the tag", "Price check", "What size is this?"],
+            isBuiltIn: true
+        )
+    }
+
     static let builtInModes: [VisionMode] = [
         general, translator, surroundings, mechanic, hvac, plumber, electrician,
-        qrScanner, inventory, safetyInspector, documentReader,
+        qrScanner, inventory, safetyInspector, documentReader, thrift,
     ]
 }
 

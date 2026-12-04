@@ -23,6 +23,7 @@ struct SettingsView: View {
                     directSection
                     memorySection
                     modesSection
+                    ThriftSettingsSection(store: viewModel.thriftStore, scanner: viewModel.thriftScanner)
                     cameraSection
                     rayBanSection
                     voiceSection

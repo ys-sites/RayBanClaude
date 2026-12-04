@@ -70,6 +70,10 @@ final class SessionViewModel: ObservableObject {
     let rayBanManager = RayBanManager()
     let phoneActions = PhoneActionHandler()
     let directClient = DirectClaudeClient()
+    /// Thrift mode: settings, cheat sheet and finds log
+    let thriftStore = ThriftStore()
+    /// Thrift live scan
+    let thriftScanner = ThriftScanner()
     /// What Claude remembers about you – in demo mode only in memory
     let memory = MemoryStore(persistent: !DemoMode.isActive)
 
@@ -84,6 +88,14 @@ final class SessionViewModel: ObservableObject {
     private let lastPhotoValidity: TimeInterval = 120
     /// Route of the question currently being processed
     private var processingRoute: Route = .none
+    /// After this announcement go straight back to rest (no follow-up listening) – e.g. "Thrift mode on."
+    private var restAfterSpeech = false
+    /// A scan find was just announced – listen briefly for "good call" / "bad call" afterwards
+    private var announcedScanHit = false
+    /// "Save that" uses the last scan result only if it is this fresh
+    private let saveThatValidity: TimeInterval = 20
+    /// Pause between the find chime and the spoken find
+    private let findChimeLead: UInt64 = 350_000_000             // 0.35 s
 
     /// Without a delivery confirmation, a message counts as lost after this time
     private let ackTimeout: UInt64 = 10_000_000_000
@@ -106,6 +118,7 @@ final class SessionViewModel: ObservableObject {
         setupBridgeCallbacks()
         setupSpeechCallbacks()
         setupPhoneActions()
+        setupThrift()
         memory.onChange = { [weak self] in self?.syncMemory() }
         if DemoMode.isActive {
             loadDemo()
@@ -327,10 +340,18 @@ final class SessionViewModel: ObservableObject {
         }
         speechManager.onSpeechFinished = { [weak self] in
             guard let self, self.state == .speaking else { return }
+            let afterFind = self.announcedScanHit
+            self.announcedScanHit = false
+            if self.restAfterSpeech {
+                self.restAfterSpeech = false
+                self.goIdle()
+                return
+            }
             // canTalk instead of isConnected – otherwise there was never a follow-up without a PC (direct)
             if self.config.autoListen && self.canTalk {
                 // Wait briefly for a follow-up – with the wake word, return to standby afterwards
-                let timeout = self.config.wakeWordEnabled ? self.followUpTimeout : nil
+                // (after a scan find always briefly, so "good call" works without "Hey Claude")
+                let timeout = self.config.wakeWordEnabled || afterFind ? self.followUpTimeout : nil
                 if AudioSessionManager.shared.needsSettleDelay {
                     // Experimental voice quality just switched back to the glasses mic – give the route a moment
                     DispatchQueue.main.asyncAfter(deadline: .now() + 0.8) { [weak self] in
@@ -620,6 +641,9 @@ final class SessionViewModel: ObservableObject {
             goIdle()
             return
         }
+        if let command = ThriftCommand.parse(text), await handleThriftCommand(command, text: text) {
+            return
+        }
         guard !isProcessing else {
             notice = "Claude is still answering – wait a moment"
             goIdle()
@@ -640,15 +664,17 @@ final class SessionViewModel: ObservableObject {
         processingRoute = currentRoute
         errorMessage = nil
         goIdle() // while Claude is thinking, the app keeps responding to "Hey Claude"
-        // Like Meta AI: photo only if the question needs one – otherwise the camera stays off
-        let image = VisionIntent.needsImage(text) ? await photoForQuestion() : nil
+        // Like Meta AI: photo only if the question needs one – otherwise the camera stays off.
+        // In Thrift mode every question is about the item in front of you.
+        let wantsPhoto = VisionIntent.needsImage(text) || isThriftMode
+        let image = wantsPhoto ? await photoForQuestion() : nil
 
         if currentRoute == .direct {
             await sendDirect(text: text, image: image)
         } else if viaChannel {
             do {
                 armWatchdog(replyTimeout: false)
-                try await bridge.send(.init(id: id, text: text, source: activeFrameSource, mode: modeManager.activeMode, image: image))
+                try await bridge.send(.init(id: id, text: text, source: activeFrameSource, mode: promptMode, image: image))
             } catch {
                 errorMessage = error.localizedDescription
                 finishProcessing()
@@ -707,7 +733,7 @@ final class SessionViewModel: ObservableObject {
     /// No PC: directly to the Claude API; phone actions and photos run locally
     private func sendDirect(text: String, image: Data?) async {
         do {
-            let answer = try await directClient.ask(text, image: image, mode: modeManager.activeMode, config: config,
+            let answer = try await directClient.ask(text, image: image, mode: promptMode, config: config,
                                                     memory: config.memoryEnabled ? memory.texts : nil) { [weak self] name, input in
                 await self?.executeDirectTool(name: name, input: input)
                     ?? DirectClaudeClient.ToolOutput(text: "App not available", isError: true)
@@ -716,6 +742,7 @@ final class SessionViewModel: ObservableObject {
             sessionQuestions += 1
             sessionUsage.add(answer.usage)
             sessionModel = config.directModel
+            if thriftScanner.isScanning { thriftScanner.addUsage(answer.usage) }
             finishProcessing()
             speak(answer.text, audioPath: nil)
         } catch {
@@ -768,7 +795,7 @@ final class SessionViewModel: ObservableObject {
     }
 
     private func sendViaGateway(text: String, image: Data?) async {
-        let mode = modeManager.activeMode
+        let mode = promptMode
         // Only send the mode context when it changes (the conversation remembers it)
         var prefix = lastGatewayMode == mode.id ? "" : "[Mode \"\(mode.name)\": \(mode.systemPrompt)]\n\n"
         lastGatewayMode = mode.id
@@ -848,7 +875,7 @@ final class SessionViewModel: ObservableObject {
             // Reply even without a photo – otherwise Claude waits in vain
             try await bridge.send(.init(id: "photo-\(UUID().uuidString.prefix(8))",
                                         text: photo == nil ? "(Photo not possible – camera not ready)" : "",
-                                        source: activeFrameSource, mode: modeManager.activeMode, image: photo, inReplyTo: id))
+                                        source: activeFrameSource, mode: promptMode, image: photo, inReplyTo: id))
         } catch {
             errorMessage = error.localizedDescription
         }
@@ -940,6 +967,174 @@ final class SessionViewModel: ObservableObject {
         let saysYes = words.contains { yesWords.contains($0) }
         if saysNo { return false } // when in doubt, deny
         return saysYes ? true : nil
+    }
+
+    // MARK: - Thrift mode
+
+    var isThriftMode: Bool { modeManager.activeMode.id == VisionMode.thrift.id }
+
+    /// The active mode as sent to Claude – Thrift mode carries the user's sizes, platform and cheat sheet
+    private var promptMode: VisionMode {
+        isThriftMode ? VisionMode.makeThrift(prompt: thriftStore.settings.chatPrompt) : modeManager.activeMode
+    }
+
+    private func setupThrift() {
+        let scanner = thriftScanner
+        scanner.currentImage = { [weak self] in self?.rayBanManager.latestImage }
+        scanner.cameraRunning = { [weak self] in
+            guard let glasses = self?.rayBanManager else { return false }
+            glasses.keepScanCameraAlive()
+            return glasses.isRunning
+        }
+        scanner.mayScanNow = { [weak self] in
+            guard let self else { return false }
+            return !self.isProcessing && !self.speechManager.isSpeaking
+                && (self.state == .standby || self.state == .idle)
+        }
+        scanner.settings = { [weak self] in self?.thriftStore.settings ?? ThriftSettings() }
+        scanner.apiKey = { [weak self] in self?.config.anthropicAPIKey ?? "" }
+        scanner.onFrameSent = { [weak self] in
+            if self?.thriftStore.settings.tickSound == true { Chime.shared.playTick() }
+        }
+        scanner.onHit = { [weak self] result in self?.announceScanHit(result) }
+        scanner.onStop = { [weak self] reason in self?.thriftScanStopped(reason) }
+
+        rayBanManager.$hingesOpen
+            .removeDuplicates()
+            .sink { [weak self] open in if open == false { self?.thriftScanner.stop(.glassesFolded) } }
+            .store(in: &cancellables)
+        rayBanManager.$donned
+            .removeDuplicates()
+            .sink { [weak self] worn in if worn == false { self?.thriftScanner.stop(.glassesOff) } }
+            .store(in: &cancellables)
+        modeManager.$activeMode
+            .map(\.id)
+            .removeDuplicates()
+            .sink { [weak self] id in if id != VisionMode.thrift.id { self?.thriftScanner.stop(.modeChanged) } }
+            .store(in: &cancellables)
+    }
+
+    /// Start button in Thrift mode and "start thrift mode" / "start scanning"
+    func startThriftScan() {
+        guard !thriftScanner.isScanning else {
+            announce("Thrift mode is already on.")
+            return
+        }
+        guard config.hasDirectKey else {
+            announce("Thrift scanning needs your Claude API key. Add it in Settings under No PC.")
+            return
+        }
+        guard activeFrameSource == .rayBan, rayBanManager.isRegistered else {
+            announce("Thrift scanning needs the Ray-Ban glasses connected.")
+            return
+        }
+        if !isThriftMode { modeManager.setActiveMode(VisionMode.thrift) }
+        notice = "Starting the glasses camera …"
+        goIdle()
+        Task { [weak self] in
+            guard let self else { return }
+            let started = await self.rayBanManager.beginScanning(detector: self.thriftScanner.detector)
+            self.notice = nil
+            guard started else {
+                self.announce("The glasses camera did not start, so thrift mode is off.")
+                return
+            }
+            // Stopped or switched mode while the camera was starting
+            guard self.isThriftMode, self.rayBanManager.scanning else {
+                self.rayBanManager.endScanning()
+                return
+            }
+            self.thriftScanner.start()
+            self.transcript.append(TranscriptMessage(role: .system, text: "🏷 Thrift mode on – scanning"))
+            self.announce("Thrift mode on.", note: false)
+        }
+    }
+
+    /// Stop button and "stop thrift mode" / "stop scanning"
+    func stopThriftScan() {
+        if thriftScanner.isScanning {
+            thriftScanner.stop(.user)
+        } else {
+            rayBanManager.endScanning() // still starting up
+        }
+    }
+
+    private func thriftScanStopped(_ reason: ThriftScanner.StopReason) {
+        rayBanManager.endScanning()
+        transcript.append(TranscriptMessage(role: .system, text: "🏷 \(reason.note)"))
+        // Don't talk over an answer that is on its way – the transcript line is enough then
+        guard !isProcessing else { return }
+        announce("Thrift mode off.", note: false)
+    }
+
+    /// Speak a short status line, then go back to rest (no follow-up listening)
+    private func announce(_ text: String, note: Bool = true) {
+        if note { transcript.append(TranscriptMessage(role: .system, text: "🏷 \(text)")) }
+        restAfterSpeech = true
+        announcedScanHit = false
+        speak(text, audioPath: nil)
+    }
+
+    /// Worth announcing (the scanner already checked confidence, minimum resale and repeats)
+    private func announceScanHit(_ result: ThriftScanResult) {
+        guard thriftScanner.isScanning, !isProcessing, !speechManager.isSpeaking,
+              state == .standby || state == .idle else { return }
+        transcript.append(TranscriptMessage(role: .system,
+            text: "🏷 \(result.say)" + (result.resale.isEmpty ? "" : " (\(result.resale))")))
+        UINotificationFeedbackGenerator().notificationOccurred(.success)
+        speechManager.stopListening()
+        state = .speaking
+        Chime.shared.playFind()
+        Task { [weak self, findChimeLead] in
+            try? await Task.sleep(nanoseconds: findChimeLead)
+            guard let self, self.state == .speaking, !self.speechManager.isSpeaking else { return }
+            self.restAfterSpeech = false
+            self.announcedScanHit = true
+            self.speak(result.say, audioPath: nil)
+        }
+    }
+
+    /// - Returns: true if the command was handled (otherwise it goes to Claude as a normal question)
+    private func handleThriftCommand(_ command: ThriftCommand, text: String) async -> Bool {
+        switch command {
+        case .start:
+            transcript.append(TranscriptMessage(role: .user, text: text))
+            startThriftScan()
+        case .stop:
+            transcript.append(TranscriptMessage(role: .user, text: text))
+            if thriftScanner.isScanning { stopThriftScan() } else { announce("Thrift mode is already off.") }
+        case .goodCall, .badCall, .saveThat:
+            guard isThriftMode else { return false }
+            transcript.append(TranscriptMessage(role: .user, text: text))
+            await saveThriftFind(command)
+        }
+        return true
+    }
+
+    private func saveThriftFind(_ command: ThriftCommand) async {
+        if command == .goodCall || command == .badCall {
+            guard let hit = thriftScanner.lastHit else {
+                announce("There's no find to rate yet.")
+                return
+            }
+            let verdict: ThriftFind.Verdict = command == .goodCall ? .good : .bad
+            thriftStore.addFind(brand: hit.result.brand, item: hit.result.item, resale: hit.result.resale,
+                                verdict: verdict, photo: hit.photo)
+            announce(verdict == .good ? "Saved as a good call." : "Saved as a bad call.")
+            return
+        }
+        // "Save that": the item in view now, labeled if it was just scanned
+        let recent = thriftScanner.lastScan.flatMap { Date().timeIntervalSince($0.date) < saveThatValidity ? $0 : nil }
+        var photo = rayBanManager.isRunning ? rayBanManager.latestImage : nil
+        if photo == nil, let data = await activeSource.capturePhoto() { photo = UIImage(data: data) }
+        if photo == nil { photo = recent?.photo }
+        guard let photo else {
+            announce("I couldn't get a picture to save.")
+            return
+        }
+        thriftStore.addFind(brand: recent?.result.brand ?? "", item: recent?.result.item ?? "",
+                            resale: recent?.result.resale ?? "", verdict: .none, photo: photo)
+        announce("Saved.")
     }
 
     // MARK: - History

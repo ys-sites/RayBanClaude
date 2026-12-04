@@ -27,7 +27,14 @@ New in 2.2.0 (branch `upgrade-voice-audio`, 03.12.):
 - **Voice engine** (*Settings → Voice*): Kokoro-82M on-device via FluidAudio 0.18.5 (`KokoroSpeech.swift`; model ~100 MB downloaded on demand into Application Support, first sentence plays while the rest is synthesized, English only, falls back to the Apple voice), Apple voice, ElevenLabs. Users with a stored ElevenLabs key keep ElevenLabs. Microsoft edge-tts voices deliberately **not** built: the endpoint now needs an obfuscated client token (edge-tts `drm.py`), i.e. circumventing Microsoft's access control.
 - **Cheaper direct mode**: default model Haiku 5.5, `max_tokens` 2048 (4096 after tool results; thinking counts against it), photos 1024 px / JPEG 0.7 (take_photo results too), fresh history after 4 questions or 2 with a photo, session cost line in *Settings → No PC* (reset by "New").
 
+Thrift mode (branch `thrift-mode`, built on `upgrade-voice-audio`, 03.12.; build 14):
+- **Thrift VisionMode** (green tag): one-line answers (brand, item, "about $X–Y", grab it / maybe / skip), price check via web search for sold listings, quick actions.
+- **Live scan** (No PC + glasses only): "start thrift mode" / "start scanning" or the Start button; glasses camera stays on at 7 fps; a frame goes to Haiku 5.5 (768 px, JPEG 0.6, max 90 tokens, thinking off, cached cheat-sheet prompt, strict JSON) only when the head/picture is still ~0.8 s, the frame is bright and sharp enough, differs from the last one, and 2.5 s have passed. Speaks only for hits ≥ 0.7 confidence and ≥ the minimum resale, no repeat within 2 min, chime first. Auto-stop: 30 min, folded, taken off, cost limit, mode change.
+- Head pause via Meta's experimental `MWDATMotion` (IMU) when available, always backed up by 32×32 picture comparison.
+- "good call" / "bad call" / "save that" → finds log (thumbnails, CSV + photo export). Settings → Thrift: minimum resale, sizes, platform, cost limit, tick sound, editable flag/skip cheat sheet.
+
 ## Done recently
+- 2026-12-03: Thrift mode + live scan (branch `thrift-mode`). Not tested on hardware.
 - 2026-12-03: Version 2.2.0 (branch `upgrade-voice-audio`): voice quality modes, Kokoro voice, lower API cost. Not tested on hardware.
 - 2026-10-24: Version 2.1.0 on `main`: iPhone app in Jarvis look + glasses gestures (off by default); handover from the local chats (18.–20.10.) incorporated.
 - 2026-10-24: Cloud start hook (Philip's skills in cloud sessions).
@@ -36,6 +43,7 @@ New in 2.2.0 (branch `upgrade-voice-audio`, 03.12.):
 - 2026-10-18: Import as RayBan Claude, security holes fixed, Windows support, Meta DAT 1.0.1, German.
 
 ## Open / next steps
+- Test Thrift mode in a real store: does Motion attach (needs Motion enabled for the app in the Wearables Developer Center / developer mode)? Tune the pause, blur (minSharpness 25) and same-item (10) thresholds; check hit quality and cost per 10 min.
 - Test 2.2.0 on hardware: the voice-quality modes with the glasses (does the camera still work in "High quality, iPhone mic"? does "while speaking" break the DAT session?), Kokoro download/latency/stability (FluidAudio warns of an Apple BNNS crash in long Kokoro sessions on iOS 26.4+, issue #889), small print at 1024 px. Then decide the defaults.
 - **None of this has been tested on real hardware (glasses + iPhone)** – the most important open point; background listening is also untested.
 - Test gestures on real glasses (Settings → Ray-Ban Meta → Gestures): Does the Capture button arrive while the camera is running? Do the glasses additionally take a photo of their own? Does the open session block Meta AI? Then decide whether they should be on by default.

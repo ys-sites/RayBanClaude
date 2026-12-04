@@ -35,6 +35,9 @@ targets:
       # Experimental (developer mode/beta channel only): touchpad and button gestures of the glasses
       - package: meta-wearables-dat-ios
         product: MWDATInputs
+      # Experimental: head motion (IMU) of the glasses – Thrift live scan pause detection
+      - package: meta-wearables-dat-ios
+        product: MWDATMotion
       - package: FluidAudio
         product: FluidAudio
     settings:
@@ -44,7 +47,7 @@ targets:
         PRODUCT_BUNDLE_IDENTIFIER: $(RAYBANCLAUDE_BUNDLE_ID)
         PRODUCT_NAME: RayBanClaude
         MARKETING_VERSION: "2.2.0"
-        CURRENT_PROJECT_VERSION: "13"
+        CURRENT_PROJECT_VERSION: "14"
         SWIFT_VERSION: "5.0"
         TARGETED_DEVICE_FAMILY: "1"
         ASSETCATALOG_COMPILER_APPICON_NAME: AppIcon

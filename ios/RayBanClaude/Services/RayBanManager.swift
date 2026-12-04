@@ -4,6 +4,7 @@ import UIKit
 import MWDATCore
 import MWDATCamera
 import MWDATInputs
+import MWDATMotion
 
 /// Glasses gestures the app understands (translated from `MWDATInputs.InputEvent`)
 enum GlassesGesture: Equatable {
@@ -42,6 +43,12 @@ final class RayBanManager: NSObject, ObservableObject, FrameSource {
     @Published private(set) var deviceModel: String?
     @Published private(set) var batteryLevel: Int?
     @Published private(set) var hingesOpen: Bool?
+    /// Worn (true), taken off (false) or unknown – from the glasses' wear sensor
+    @Published private(set) var donned: Bool?
+    /// Thrift live scan: camera stays on at a low frame rate, frames and head motion go to the scanner
+    @Published private(set) var scanning = false
+    /// Head motion (IMU) arrives from the glasses during a scan
+    @Published private(set) var motionActive = false
     @Published private(set) var hasActiveDevice: Bool = false
     @Published private(set) var isRegistered: Bool = false
     @Published private(set) var registrationLabel: String = "Not registered"
@@ -111,7 +118,16 @@ final class RayBanManager: NSObject, ObservableObject, FrameSource {
 
     /// For photos only: according to Meta, `hvc1` also delivers with the iPhone locked (background) – `raw` only in the foreground.
     /// Medium resolution spares Bluetooth and battery; the photos themselves still arrive at 1440×1080.
-    private let streamConfig = StreamConfiguration(videoCodec: .hvc1, resolution: .medium, frameRate: 15)
+    private let photoStreamConfig = StreamConfiguration(videoCodec: .hvc1, resolution: .medium, frameRate: 15)
+    /// Live scan: 7 fps is plenty to notice a pause and spares battery and Bluetooth
+    private let scanStreamConfig = StreamConfiguration(videoCodec: .hvc1, resolution: .medium, frameRate: 7)
+    private var streamConfig: StreamConfiguration { scanning ? scanStreamConfig : photoStreamConfig }
+    /// Receives video frames and head motion for the scanner (thread-safe, used from SDK threads)
+    private let scanTap = ScanTap()
+    private var motion: Motion?
+    private var motionTask: Task<Void, Never>?
+    /// Motion could not be attached in this scan – don't keep trying
+    private var motionFailed = false
     /// As in Meta's BirdSpotter example: touchpad and both buttons. The capture button alone
     /// reported “active” there but delivered nothing. “Back” belongs to the app – otherwise it ends the session.
     private let inputsConfig = InputsConfiguration(sources: [.captouch, .captureButton, .actionButton], consumeBack: true)
@@ -257,6 +273,77 @@ final class RayBanManager: NSObject, ObservableObject, FrameSource {
         }
     }
 
+    // MARK: - Thrift live scan
+
+    /// Keep the camera on for the live scan. Uses the running camera if there is one (a restart on the
+    /// same session can fail, Meta issue #260), otherwise starts it at 7 fps.
+    func beginScanning(detector: PauseDetector) async -> Bool {
+        guard isArmed else { return false }
+        scanning = true
+        motionFailed = false
+        scanTap.set(detector)
+        idleStopTask?.cancel()
+        var running = isRunning
+        if !running { running = await bringUpCamera() }
+        guard running, scanning else {
+            endScanning()
+            return false
+        }
+        attachMotion()
+        return true
+    }
+
+    /// Back to normal: the camera switches off after the usual grace period
+    func endScanning() {
+        guard scanning else { return }
+        scanning = false
+        scanTap.set(nil)
+        detachMotion()
+        scheduleIdleStop()
+    }
+
+    /// While scanning: restart the camera if it went away (e.g. after a short pause)
+    func keepScanCameraAlive() {
+        guard scanning, !isRunning, !sessionPaused else { return }
+        prepareCapture()
+    }
+
+    /// Head motion from the glasses IMU (experimental Meta module; needs Motion enabled for the app)
+    private func attachMotion() {
+        guard scanning, motion == nil, !motionFailed, let session = deviceSession, session.state == .started else { return }
+        do {
+            guard let created = try session.addMotion(configuration: MotionConfiguration(samplingRate: .hz15)) else {
+                print("[Glasses] Motion not available on these glasses")
+                motionFailed = true
+                return
+            }
+            motion = created
+            let samples = created.samples
+            let tap = scanTap
+            motionTask = Task.detached {
+                for await sample in samples {
+                    if Task.isCancelled { break }
+                    tap.motion(gyro: sample.gyroscope?.simd, acceleration: sample.accelerometer?.simd)
+                }
+            }
+            created.start()
+            motionActive = true
+        } catch {
+            print("[Glasses] Motion could not be attached: \(error) – using picture comparison")
+            motionFailed = true
+        }
+    }
+
+    private func detachMotion() {
+        motionTask?.cancel()
+        motionTask = nil
+        motionActive = false
+        guard let current = motion else { return }
+        current.stop()
+        motion = nil
+        try? deviceSession?.removeMotion()
+    }
+
     /// Trigger a photo directly on the glasses (sharper than a video frame). Starts the camera on
     /// demand and switches it off again after a short grace period.
     func capturePhoto() async -> Data? {
@@ -335,6 +422,9 @@ final class RayBanManager: NSObject, ObservableObject, FrameSource {
     /// After the grace period without another photo: release the camera (and the session too, without gestures)
     private func scheduleIdleStop() {
         idleStopTask?.cancel()
+        idleStopTask = nil
+        // The live scan keeps the camera on – it switches off when the scan ends
+        guard !scanning else { return }
         idleStopTask = Task { [weak self, cameraKeepAlive] in
             try? await Task.sleep(nanoseconds: cameraKeepAlive)
             guard !Task.isCancelled, let self, self.isArmed else { return }
@@ -548,9 +638,10 @@ final class RayBanManager: NSObject, ObservableObject, FrameSource {
             }
         }.store(in: streamTokens)
 
-        stream.videoFramePublisher.listen { [weak self, gate] frame in
+        stream.videoFramePublisher.listen { [weak self, gate, scanTap] frame in
             // Conversion off the main thread, only the result goes to the UI
             guard let image = frame.makeUIImage() else { return }
+            scanTap.frame(image)
             let jpeg = gate.jpegIfDue(image)
             Task { @MainActor [weak self] in
                 guard let self, self.camera === cam else { return }
@@ -581,6 +672,7 @@ final class RayBanManager: NSObject, ObservableObject, FrameSource {
         case .streaming:
             isRunning = true
             connectionStatus = .connected
+            if scanning { attachMotion() }
         case .paused:
             // Tapped the touchpad once → stream paused; don't restart
             connectionStatus = .error(Self.pausedMessage)
@@ -666,6 +758,7 @@ final class RayBanManager: NSObject, ObservableObject, FrameSource {
         detachInputs(from: deviceSession)
         inputsRetries = 0
         inputsBlocked = false
+        detachMotion()
         stopCamera(status: status)
         sessionTokens.clear()
         deviceSession?.stop()
@@ -932,6 +1025,11 @@ final class RayBanManager: NSObject, ObservableObject, FrameSource {
         case .closed: hingesOpen = false
         default: hingesOpen = nil
         }
+        switch state.donState {
+        case .donned: donned = true
+        case .doffed: donned = false
+        default: donned = nil
+        }
         // The camera restarts at the next photo anyway – only the session for gestures comes back
         if returned { ensureGestureSession(resetRetries: true) }
     }
@@ -987,6 +1085,28 @@ final class RayBanManager: NSObject, ObservableObject, FrameSource {
 }
 
 /// Throttles JPEG generation (thread-safe, runs in the glasses listener).
+/// Hands frames and IMU samples from the SDK threads to the scanner's pause detector (nil = not scanning)
+final class ScanTap: @unchecked Sendable {
+    private let lock = NSLock()
+    private var detector: PauseDetector?
+
+    func set(_ detector: PauseDetector?) {
+        lock.lock(); defer { lock.unlock() }
+        self.detector = detector
+    }
+
+    private var current: PauseDetector? {
+        lock.lock(); defer { lock.unlock() }
+        return detector
+    }
+
+    func frame(_ image: UIImage) { current?.receiveFrame(image) }
+
+    func motion(gyro: SIMD3<Float>?, acceleration: SIMD3<Float>?) {
+        current?.receiveMotion(gyro: gyro, acceleration: acceleration)
+    }
+}
+
 final class FrameGate: @unchecked Sendable {
     private let lock = NSLock()
     private var frameInterval: TimeInterval = 1.0

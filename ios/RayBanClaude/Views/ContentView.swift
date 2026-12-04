@@ -83,6 +83,7 @@ struct ContentView: View {
         VStack(spacing: 0) {
             topBar.padding(.horizontal, 16).padding(.top, 4)
             modeSelector.padding(.top, 6)
+            ThriftScanBar(viewModel: viewModel, scanner: viewModel.thriftScanner, modeManager: viewModel.modeManager)
             if !viewModel.phoneActions.timers.isEmpty {
                 TimersBar(timers: viewModel.phoneActions.timers) { viewModel.phoneActions.cancel($0) }
                     .padding(.top, 6)
