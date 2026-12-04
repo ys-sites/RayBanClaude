@@ -56,24 +56,36 @@ enum WakeWord {
     }
 }
 
-/// Short two-tone chime as “I'm listening” feedback – generated in memory
-/// and played over the active audio route (so also through the glasses).
+/// Short synthesized feedback sounds generated purely in code (no licensed audio):
+/// - Hit found: bright, rising shimmer (< 250 ms, ~−12 dBFS)
+/// - Saved: soft, warm two-note confirmation (< 270 ms, ~−12 dBFS)
+/// - Scan sent: tiny damped micro-tick (< 35 ms, ~−12 dBFS)
+/// - Wake word: crisp two-note listening chime (< 200 ms, ~−12 dBFS)
 @MainActor
 final class Chime {
     static let shared = Chime()
     private var player: AVAudioPlayer?
-    /// Two short tones (G5, D6) – "I'm listening"
-    private let wav = Chime.makeWAV(tones: [(784, 0.09), (1175, 0.13)])
-    /// Thrift scan: three rising tones (C6, E6, G6) before a find is announced
-    private let findWav = Chime.makeWAV(tones: [(1047, 0.07), (1319, 0.07), (1568, 0.14)])
-    /// Thrift scan: a very short, quiet tick when a frame is sent (optional)
-    private let tickWav = Chime.makeWAV(tones: [(2093, 0.025)])
 
-    func play() { play(wav, volume: 0.7) }
+    private static let sampleRate = 44_100.0
+    /// Target peak calibration ≈ −12 dBFS (10^(-12/20) ≈ 0.2512)
+    private static let targetPeak: Double = 0.2512
 
-    func playFind() { play(findWav, volume: 0.7) }
+    /// Wake word acknowledgement: clean rising fifth (G5 → D6, 190 ms, −12 dBFS)
+    private let wakeWav = Chime.makeWakeChime()
+    /// Hit found: bright, rising 3-note harmonic arpeggio (C6 → E6 → G6, 240 ms, −12 dBFS)
+    private let findWav = Chime.makeHitFoundChime()
+    /// Saved: soft, warm two-note confirmation (D5 → A5, 260 ms, −12 dBFS)
+    private let savedWav = Chime.makeSavedChime()
+    /// Scan sent: tiny damped percussive tick (28 ms, −12 dBFS)
+    private let tickWav = Chime.makeScanTick()
 
-    func playTick() { play(tickWav, volume: 0.25) }
+    func play() { play(wakeWav, volume: 1.0) }
+
+    func playFind() { play(findWav, volume: 1.0) }
+
+    func playSaved() { play(savedWav, volume: 1.0) }
+
+    func playTick() { play(tickWav, volume: 0.75) }
 
     private func play(_ data: Data, volume: Float) {
         do {
@@ -86,27 +98,96 @@ final class Chime {
         }
     }
 
-    /// 16-bit mono WAV of short sine tones with soft edges
-    private static func makeWAV(tones: [(frequency: Double, seconds: Double)]) -> Data {
-        let sampleRate = 44_100.0
-        var samples: [Int16] = []
-        for tone in tones {
-            let count = Int(sampleRate * tone.seconds)
-            let fade = max(1, min(Int(sampleRate * 0.012), count / 2))
-            for i in 0..<count {
-                let envelope = min(1.0, Double(min(i, count - i)) / Double(fade))
-                let value = sin(2 * .pi * tone.frequency * Double(i) / sampleRate) * envelope * 0.45
-                samples.append(Int16(value * Double(Int16.max)))
-            }
+    // MARK: - Procedural sfx-generator recipes (under 300 ms each, calibrated to −12 dBFS)
+
+    /// Bright rising shimmer: three overlapping harmonic bell notes (C6, E6, G6), 240 ms total
+    private static func makeHitFoundChime() -> Data {
+        let total = Int(sampleRate * 0.24)
+        var buffer = [Double](repeating: 0, count: total)
+        let notes: [(start: Double, duration: Double, freq: Double)] = [
+            (0.00, 0.13, 1046.50), // C6
+            (0.055, 0.14, 1318.51), // E6
+            (0.11, 0.13, 1567.98), // G6
+        ]
+        for note in notes {
+            addTone(to: &buffer, startSec: note.start, durationSec: note.duration,
+                    freq: note.freq, overtone2: 0.28, overtone3: 0.08, attackSec: 0.004, decayRate: 18.0)
         }
+        return encodeNormalizedWAV(buffer)
+    }
+
+    /// Soft two warm notes: gentle D5 → A5 ascending fifth with mellow timbre, 260 ms total
+    private static func makeSavedChime() -> Data {
+        let total = Int(sampleRate * 0.26)
+        var buffer = [Double](repeating: 0, count: total)
+        addTone(to: &buffer, startSec: 0.00, durationSec: 0.14,
+                freq: 587.33, overtone2: 0.14, overtone3: 0.0, attackSec: 0.012, decayRate: 11.0) // D5
+        addTone(to: &buffer, startSec: 0.095, durationSec: 0.165,
+                freq: 880.00, overtone2: 0.12, overtone3: 0.0, attackSec: 0.014, decayRate: 10.5) // A5
+        return encodeNormalizedWAV(buffer)
+    }
+
+    /// Tiny tick: short 28 ms damped glass/wood micro-click at 1850 Hz
+    private static func makeScanTick() -> Data {
+        let total = Int(sampleRate * 0.028)
+        var buffer = [Double](repeating: 0, count: total)
+        for i in 0..<total {
+            let t = Double(i) / sampleRate
+            let attack = min(1.0, t / 0.0015)
+            let decay = exp(-t * 145.0)
+            let body = sin(2.0 * .pi * 1850.0 * t) + 0.35 * sin(2.0 * .pi * 3700.0 * t)
+            buffer[i] = body * attack * decay
+        }
+        return encodeNormalizedWAV(buffer)
+    }
+
+    /// Crisp listening chime (G5 → D6), 190 ms total
+    private static func makeWakeChime() -> Data {
+        let total = Int(sampleRate * 0.19)
+        var buffer = [Double](repeating: 0, count: total)
+        addTone(to: &buffer, startSec: 0.00, durationSec: 0.09,
+                freq: 783.99, overtone2: 0.16, overtone3: 0.0, attackSec: 0.006, decayRate: 16.0)
+        addTone(to: &buffer, startSec: 0.07, durationSec: 0.12,
+                freq: 1174.66, overtone2: 0.18, overtone3: 0.0, attackSec: 0.006, decayRate: 15.0)
+        return encodeNormalizedWAV(buffer)
+    }
+
+    private static func addTone(to buffer: inout [Double], startSec: Double, durationSec: Double,
+                                freq: Double, overtone2: Double, overtone3: Double,
+                                attackSec: Double, decayRate: Double) {
+        let startIdx = Int(startSec * sampleRate)
+        let count = Int(durationSec * sampleRate)
+        let fadeOut = max(1, Int(0.012 * sampleRate))
+        for i in 0..<count {
+            let idx = startIdx + i
+            guard idx >= 0, idx < buffer.count else { continue }
+            let t = Double(i) / sampleRate
+            let attack = min(1.0, t / max(attackSec, 0.001))
+            let tailFade = min(1.0, Double(count - i) / Double(fadeOut))
+            let env = attack * exp(-t * decayRate) * tailFade
+            let wave = sin(2.0 * .pi * freq * t)
+                + overtone2 * sin(2.0 * .pi * freq * 2.0 * t)
+                + overtone3 * sin(2.0 * .pi * freq * 3.0 * t)
+            buffer[idx] += wave * env
+        }
+    }
+
+    /// Normalizes peak to −12 dBFS and writes 16-bit mono PCM WAV
+    private static func encodeNormalizedWAV(_ buffer: [Double]) -> Data {
+        let peak = buffer.reduce(0.0) { max($0, abs($1)) }
+        let scale = peak > 1e-6 ? (targetPeak / peak) : 0.0
         var data = Data()
+        data.reserveCapacity(44 + buffer.count * 2)
         func append<T: FixedWidthInteger>(_ value: T) { withUnsafeBytes(of: value.littleEndian) { data.append(contentsOf: $0) } }
-        let byteCount = UInt32(samples.count * 2)
+        let byteCount = UInt32(buffer.count * 2)
         data.append(contentsOf: Array("RIFF".utf8)); append(UInt32(36) + byteCount)
         data.append(contentsOf: Array("WAVEfmt ".utf8)); append(UInt32(16)); append(UInt16(1)); append(UInt16(1))
         append(UInt32(sampleRate)); append(UInt32(sampleRate) * 2); append(UInt16(2)); append(UInt16(16))
         data.append(contentsOf: Array("data".utf8)); append(byteCount)
-        samples.forEach { append($0) }
+        for sample in buffer {
+            let clamped = max(-1.0, min(1.0, sample * scale))
+            append(Int16((clamped * Double(Int16.max)).rounded()))
+        }
         return data
     }
 }

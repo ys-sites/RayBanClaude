@@ -1321,6 +1321,7 @@ final class SessionViewModel: ObservableObject {
                 likedStore.add(brand: hit.result.brand, item: hit.result.item, color: "",
                                action: .goodCall, photo: hit.photo)
             }
+            Chime.shared.playSaved()
             announce(verdict == .good ? "Saved as a good call." : "Saved as a bad call.")
             return
         }
@@ -1349,6 +1350,7 @@ final class SessionViewModel: ObservableObject {
                             listingDraft: draft)
         likedStore.add(brand: recent?.result.brand ?? "", item: recent?.result.item ?? "", color: "",
                        action: isBought ? .bought : .saved, photo: photo)
+        Chime.shared.playSaved()
         announce(isBought ? "Saved to your bought items with a listing draft, sir." : "Saved, sir.")
     }
 
@@ -1774,6 +1776,7 @@ final class SessionViewModel: ObservableObject {
         }
         likedStore.add(brand: brand, item: itemName, color: color,
                        action: bought ? .bought : .saved, photo: photo)
+        Chime.shared.playSaved()
         transcript.append(TranscriptMessage(role: .system,
             text: bought ? "🛍 Bought: \(entry.title)" : "🛍 Shortlist: \(entry.title)"))
         let label = bought ? "Noted, added to your bought items" : (item == nil ? "Saved" : "Put aside")
@@ -1962,6 +1965,7 @@ final class SessionViewModel: ObservableObject {
             return
         }
         let message = await addClosetItem(from: photo)
+        if message.hasPrefix("Added") { Chime.shared.playSaved() }
         announce(stylistStore.settings.polite(message.trimmingCharacters(in: CharacterSet(charactersIn: "."))), note: false)
     }
 

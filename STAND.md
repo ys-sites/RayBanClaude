@@ -1,7 +1,7 @@
-# Status: RayBan Claude (handover 2026-10-24)
+# Status: RayBan Claude (updated 2026-12-04)
 
 ## What it is
-Turns Philip's Ray-Ban Meta (Gen 2) or the iPhone into Claude's eyes and ears – "like Meta AI, but with Claude". The iPhone app (wake word "Hey Claude"/"Claudi") talks over Wi-Fi or Tailscale to Claude Code (Claude subscription) on the Windows PC; without a PC, as a fallback, directly via the Claude API. A copy of `mrdulasolutions/visionclaude`, renamed to RayBan Claude and tailored to Ray-Ban Meta Gen 2.
+Turns Ray-Ban Meta (Gen 2) or the iPhone into Jarvis — Claude's eyes and ears in a calm butler persona ("Hey Jarvis", with "Hey Claude" kept as a fallback). The iPhone app talks over Wi-Fi or Tailscale to Claude Code (Claude subscription) on the Windows PC, or runs standalone in No PC mode directly via the Anthropic Messages API. Forked at `ys-sites/RayBanClaude` (originally adapted from `diegohosilver/RayBanClaude` / `mrdulasolutions/visionclaude`).
 
 ## Goal
 - The glasses should feel like Meta AI, but with Claude.
@@ -40,7 +40,41 @@ Personal stylist (branch `stylist`, built on `thrift-mode`, 03.12.; version 2.3.
 - Shortlist ("save it", "where was it", "what's on my shortlist", "clear shortlist"), "quiet" / "talk more". One-file backup (profile + shortlist + finds with photos) via share sheet, import via Files.
 - Not done: style profile for the PC bridge (would touch `channel/`; skipped as risk).
 
+Upgrade 4 — Real price data & reference matching (branch `price-data`, built on `stylist`, 04.12.; version **2.4.0**, build **16**, CI green):
+- **Real market data (`PriceData.swift`, `PriceDataService.swift`, `PriceDataViews.swift`):** eBay Browse API (`EBAY_CA` Canada default, OAuth token cached, keyword + visual image search, 7-day disk cache per `marketplace|brand|item|size`, 4 s timeout) and SoldFetch REST API for actual sold prices, plus optional Google Cloud Vision Web Detection brand fallback when Claude confidence < 0.65. App runs smoothly without API keys (falls back cleanly to labeled estimates).
+- **Programmatic `PriceVerdict`:** separates real sold comps, asking comps (discounted conservatively), and Claude estimates; factors in condition warnings, thrift tag price, minimum resale, and budget before returning `grabIt` / `maybe` / `skip`.
+- **Visual taste memory (`LikedItemsStore.swift`):** on-device Apple Vision `VNFeaturePrintObservation` matching against items the user rated `"good call"`, `"save it"`, or `"I bought it"` (no cloud embedding cost).
+- **Opt-in Calendar awareness (`CalendarContextProvider.swift`):** EventKit (off by default, today & tomorrow only) for subtle outfit context and time warnings while shopping.
+- Research & attributions documented in `docs/THRIFT-RESEARCH.md` and `docs/CREDITS.md`.
+
+Upgrades 6 & 7 — Jarvis persona, standout-piece Stylist, colors, My Closet, tag reading & fake check (branch `closet`, built on `price-data`, 04.12.; version **2.5.0**, build **17**, CI green):
+- **Wake word & Jarvis butler persona (`WakeWord.swift`, `DirectClaudeClient.swift`, `StylistScanner.swift`):** `"Hey Jarvis"` primary wake word (`"Hey Claude"` kept as fallback), calm butler tone across all modes.
+- **Standout-piece Stylist mode:** resale pricing is **off by default** in Stylist mode (toggleable in Settings) so live scanning surfaces genuinely impressive fabrics, tailoring, and palette/closet matches rather than resale flips; supports `"Read my style back to me"`, `"What should I wear to university today?"`, `"I'm going out with friends after class. What should I change?"`, `"Does this fit the style I'm trying to build?"`, and natural taste-learning comments.
+- **Color & profile import (`StyleProfile.swift`, `StylistViews.swift`):** one-tap Files import for private local `my-colors.json` and `my-style-profile.json` (which also seeds My Closet staples); personal media and profiles stay strictly out of Git.
+- **My Closet (`ClosetStore.swift`, `ClosetViews.swift`):** on-device wardrobe catalog with `"Add this to my closet"`, `"What does this go with?"` (free on-device compatibility + duplicate check before a compact text-only Haiku check), and inclusion in one-file style backups.
+- **On-device tag reading (`TagReader.swift`):** free Apple Vision OCR extraction for RN/CA numbers, vintage Made-in origins (`USA`, `Canada`, `Japan`, `Italy`, `England`, `Scotland`, `Portugal`, `France`), union tags, premium fabrics, and size matching (`"Who made this?"` / `"Check the RN"`).
+- **Guided fake check (`AuthenticityChecker.swift`):** 4-shot close-up inspection (`"Is this real?"` — logo, neck tag, care tag, hardware) with blur gate prompting the iPhone camera when glasses shots are too soft, editable risky-brand list, and cautious red-flag verdicts.
+- **Privacy & listing drafts (`PrivacyImageProcessor.swift`, `ThriftSettings.swift`):** on-device face blurring ON by default for saved photos and external API crops; `"I bought it"` generates a copy-ready `ListingDraft` (never auto-posted).
+- Reusable skills added under `.claude/skills/` (`personal-fashion-stylist`, `firecrawl-search`, `firecrawl-scrape`).
+
+Upgrade 5 — Efficiency pass (branch `efficiency`, built on `closet`, 04.12.; version **2.6.0**, build **18**, CI green, 0 warnings):
+- **More on-device for free:** Apple Vision OCR (`TextSpotter` + `BrandMatcher`) is now the first gate on EVERY scan path (`ThriftScanner` and `StylistScanner`, both On pause and Continuous) — confirmed skip-list brands skip Claude completely; frames crop to the **center 60%** (`ImageTools.cropCenter`) with a full-frame fallback only if the crop finds nothing; `RecentFrameMemory` skips near-duplicate frames for **20 seconds** per item.
+- **Cheaper Claude calls:** `"thinking": ["type": "disabled"]` on all short-answer paths (scans, Thrift one-liners, Stylist remarks, profile extraction, closet/tag helpers), keeping low-effort thinking only for open user questions or `"think harder"`; tight `max_tokens` per path (scans 150–200, short chat 150, profile extraction 120) with automatic single retry only when `stop_reason == "max_tokens"`; two-block prompt caching (stable rules + cheat sheet first, profile summary frozen and refreshed at most every **10 minutes** or next session, changing context last); Haiku 5.5 everywhere by default, escalating to Sonnet 5.5 only on `"think harder"` or above-budget buying decisions.
+- **Smarter price lookups:** skipped when Claude's estimate is below `minResale`; keyed on `marketplace|brand|item|size` using OCR-detected size; SoldFetch/eBay always preferred over Claude web search (web search used only when price APIs return nothing).
+- **Battery defaults:** Stylist scan defaults to **On pause** (2 fps stream via `RayBanManager`; Continuous available on request via `"continuous mode"` and auto-drops to On pause after **10 minutes without a hit**); glasses camera stream auto-releases after **60 seconds without a scan or question**; live camera preview rendering is disabled whenever the app is not in the foreground.
+- **Usage telemetry (`UsageTracker.swift`, `UsageViews.swift`):** *Settings → No PC → Usage* tracks per-session and daily scans, free on-device skips, Claude calls, price lookups + cache hits, web searches, prompt cache hit rate (`cache_read_input_tokens` vs `input_tokens`), estimated cost in **CAD**, and **cost per hour of scanning**.
+
+Stage 4 — Audio polish (branch `audio-polish`, built on `efficiency`, 04.12.; version **2.7.0**, build **19**):
+- **On-device voice cleanup (`SpeechAudioChain.swift`, `KokoroSpeech.swift`, `SpeechManager.swift`):** both Kokoro and Apple TTS run through an offline `AVAudioEngine` chain (80 Hz high-pass filter, gentle de-ess at 6.5 kHz / 8.5 kHz, K-weighted loudness normalization to **−16 LUFS** with soft-knee −1 dBFS peak limiting, plus Butler pitch shift in the same pass).
+- **Ear-friendly text rewriter (`SpeechTextFormatter.swift`):** pure in-code preprocessing before TTS (no extra Claude call) — strips markdown/URLs, speaks price ranges and currency naturally (`"$55–$70"` → `"about fifty-five to seventy dollars"`), spells numbers and percentages as words, and breaks long responses into one-idea sentences of **≤ 20 words**.
+- **Synthesized chimes (`WakeWord.swift`):** three distinct procedural sounds under 300 ms calibrated to **−12 dBFS** (no licensed audio): **hit found** (bright rising shimmer, 240 ms), **saved** (soft warm two-note interval, 260 ms), and **scan sent** (tiny 28 ms micro-tick).
+
 ## Done recently
+- 2026-12-04: Stage 4 audio polish (branch `audio-polish`, 2.7.0 / build 19) + `STAND.md` updated for Upgrades 4–7.
+- 2026-12-04: Upgrade 5 efficiency pass (branch `efficiency`, 2.6.0 / build 18) — CI green, 0 warnings.
+- 2026-12-04: Upgrades 6 & 7 + Jarvis persona + My Closet + TagReader + Fake Check (branch `closet`, 2.5.0 / build 17) — CI green.
+- 2026-12-04: Upgrade 4 real price data + LikedItemsStore + EventKit calendar (branch `price-data`, 2.4.0 / build 16) — CI green.
+- 2026-12-04: Thrift cost limit raised to `$1.00`, accidental upstream PR #6 closed, `stylist` CI green.
 - 2026-12-03: Personal stylist + Butler voice (branch `stylist`). Not tested on hardware.
 - 2026-12-03: Thrift mode + live scan (branch `thrift-mode`). Not tested on hardware.
 - 2026-12-03: Version 2.2.0 (branch `upgrade-voice-audio`): voice quality modes, Kokoro voice, lower API cost. Not tested on hardware.
@@ -51,19 +85,16 @@ Personal stylist (branch `stylist`, built on `thrift-mode`, 03.12.; version 2.3.
 - 2026-10-18: Import as RayBan Claude, security holes fixed, Windows support, Meta DAT 1.0.1, German.
 
 ## Open / next steps
-- Build and test `stylist` (contains 2.2.0 + Thrift + Stylist; none of the three branches has been built in CI yet). Real-store test of continuous mode: OCR hit rate at 7 fps medium resolution, remark timing, cost per 10 min, battery/heat of glasses and iPhone; listen to the Butler blend and tune weights/pitch.
-- Test Thrift mode in a real store: does Motion attach (needs Motion enabled for the app in the Wearables Developer Center / developer mode)? Tune the pause, blur (minSharpness 25) and same-item (10) thresholds; check hit quality and cost per 10 min.
-- Test 2.2.0 on hardware: the voice-quality modes with the glasses (does the camera still work in "High quality, iPhone mic"? does "while speaking" break the DAT session?), Kokoro download/latency/stability (FluidAudio warns of an Apple BNNS crash in long Kokoro sessions on iOS 26.4+, issue #889), small print at 1024 px. Then decide the defaults.
-- **None of this has been tested on real hardware (glasses + iPhone)** – the most important open point; background listening is also untested.
-- Test gestures on real glasses (Settings → Ray-Ban Meta → Gestures): Does the Capture button arrive while the camera is running? Do the glasses additionally take a photo of their own? Does the open session block Meta AI? Then decide whether they should be on by default.
-- Publish release v2.1.0 on GitHub (not possible from the cloud session – `gh` has no login there); the workflows then attach Setup.exe and .ipa themselves.
-- Add new screenshots in Jarvis look to the README (`docs/images/app-*.png`, 600 px wide) and the project page (embedded, 520 px): they are available as the artifact `ios-screenshots` in the workflow "iOS screenshots"; the download from the cloud failed because of the network allowlist (`*.blob.core.windows.net`).
-- Delete the old branches `claude/reverent-moore-d93bfa` and `claude/zealous-pascal-dfcf80` (after Philip's OK).
-- Issue #1 (VibeWorks): update dependencies, among others `@anthropic-ai/sdk` 0.135 → 1.3 (major).
-- Idea: token protection on foreign Wi-Fi networks – mutual verification without a plain-text token (on Wi-Fi the app only sends the token to the stored home address).
+- **Real hardware test (Ray-Ban Meta Gen 2 + iPhone via Sideloadly)** — highest priority; all CI builds (`stylist`, `price-data`, `closet`, `efficiency`, `audio-polish`) are untested on physical glasses:
+  - Verify `"Hey Jarvis"` wake word in pocket/locked mode and Butler voice + new −16 LUFS audio cleanup chain (both Kokoro and Apple TTS) over glasses HFP/A2DP.
+  - Test 2 fps `On pause` scanning vs 7 fps `Continuous` scanning in a real store: verify `PauseDetector` stillness at 2 fps (`pictureFreshWindow = 1.6 s`), 60% center crop hit rate, 20 s frame dedup, blur (`minSharpness = 25`), same-item (`10`) thresholds, remark timing, and 60 s idle camera release.
+  - Verify `Settings → Usage` prompt cache hit rate (`cache_read_input_tokens`) and real CAD/hr spend after 15–30 minutes of browsing.
+  - Verify eBay Browse (`EBAY_CA`) and SoldFetch API keys once developer approval completes; test `Import style profile (my-style-profile.json)` and `My Closet` on-device.
+  - Test `MWDATMotion` IMU attachment and experimental glasses gestures (`Settings → Ray-Ban Meta → Gestures`).
+- Merge `audio-polish` into `ys-sites/RayBanClaude` `main` once hardware testing passes (never touch upstream `diegohosilver/RayBanClaude`).
 - Known limits: memory leak in the Meta DAT SDK on Gen 2 (~4 MB/min, Meta issue #324) → restart the app in long sessions; Wi-Fi connection HTTP only (with token); prompt injection via camera images cannot be fully avoided.
-- Not possible / not yet: tap and hold on the temple (Meta does not release the gesture), live translation, music, reading out notifications; Android app missing.
-- The installer is not signed with a paid certificate (SmartScreen warning).
+- Not possible / not yet: tap and hold on the temple (Meta does not release the gesture), live translation, music, reading out notifications; Android app missing; PC bridge does not read the iPhone style profile.
+- The Windows installer is not signed with a paid certificate (SmartScreen warning).
 
 ## Important info
 - Tests/build: `cd channel && bun test` · `cd server && npm run build` · iOS via `ios-build.yml` (XcodeGen from `ios/project.yml`).

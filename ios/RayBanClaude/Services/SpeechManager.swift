@@ -147,6 +147,9 @@ final class SpeechManager: NSObject, ObservableObject {
     private var elevenLabsClient: ElevenLabsTTSClient?
     private var elevenLabsVoiceId: String = ElevenLabsVoice.allVoices[0].id
     private let appleSynthesizer = AVSpeechSynthesizer()
+    /// Dedicated synthesizer for offline PCM buffer capture (keeps delegate callbacks separate from direct fallback)
+    private let appleBufferSynthesizer = AVSpeechSynthesizer()
+    private var appleDirectSpeaking = false
     private var voiceEngine: VoiceEngine = .apple
     private var kokoroVoice: String = KokoroVoiceOption.defaultId
     private var kokoroSpeed: Double = 1.0
@@ -437,36 +440,39 @@ final class SpeechManager: NSObject, ObservableObject {
 
     // MARK: Speaking
 
-    /// Local speech output with the engine chosen in Settings. Kokoro and ElevenLabs fall back
-    /// to the free iPhone voice if they are not available or fail.
+    /// Local speech output with the engine chosen in Settings. Rewrites text for the ear in code first
+    /// (numbers/prices as words, max 20 words per sentence), then runs Kokoro and Apple audio through
+    /// the on-device AVAudioEngine cleanup chain (80 Hz HPF, gentle de-ess, −16 LUFS).
     func speak(_ text: String) {
         stopSpeaking()
+        let spoken = SpeechTextFormatter.formatForEar(text, languageCode: languageCode)
+        guard !spoken.isEmpty else { return }
         isSpeaking = true
         let generation = speechGeneration
         if let persona = personaVoice, KokoroSpeech.supports(languageCode: languageCode), KokoroSpeech.shared.isDownloaded {
-            speakWithKokoro(text, generation: generation, voice: persona)
+            speakWithKokoro(spoken, generation: generation, voice: persona)
             return
         }
         switch voiceEngine {
         case .elevenLabs:
             guard let client = elevenLabsClient else {
-                speakWithApple(text)
+                speakWithApple(spoken, generation: generation)
                 return
             }
             Task {
                 do {
-                    let audio = try await client.synthesize(text: text, voiceId: elevenLabsVoiceId)
+                    let audio = try await client.synthesize(text: spoken, voiceId: elevenLabsVoiceId)
                     guard isCurrent(generation) else { return }
                     play(audio)
                 } catch {
                     guard isCurrent(generation) else { return }
-                    speakWithApple(text)
+                    speakWithApple(spoken, generation: generation)
                 }
             }
         case .kokoro where KokoroSpeech.supports(languageCode: languageCode):
-            speakWithKokoro(text, generation: generation, voice: kokoroVoice)
+            speakWithKokoro(spoken, generation: generation, voice: kokoroVoice)
         case .kokoro, .apple:
-            speakWithApple(text)
+            speakWithApple(spoken, generation: generation)
         }
     }
 
@@ -476,7 +482,7 @@ final class SpeechManager: NSObject, ObservableObject {
         guard kokoro.isReady else {
             // Not downloaded, still downloading or still loading → Apple voice for this answer
             if kokoro.isDownloaded { Task { await kokoro.load(voice: voice) } }
-            speakWithApple(text)
+            speakWithApple(text, generation: generation)
             return
         }
         let parts = KokoroSpeech.splitFirstSentence(text)
@@ -489,7 +495,7 @@ final class SpeechManager: NSObject, ObservableObject {
                 print("[Speech] Kokoro failed: \(error)")
                 guard isCurrent(generation) else { return }
                 onVoiceNote?("Kokoro voice failed – using the Apple voice")
-                speakWithApple(text)
+                speakWithApple(text, generation: generation)
                 return
             }
             guard isCurrent(generation) else { return }
@@ -509,7 +515,7 @@ final class SpeechManager: NSObject, ObservableObject {
                     if let audio {
                         self.play(audio)
                     } else {
-                        self.speakWithApple(restText)
+                        self.speakWithApple(restText, generation: generation)
                     }
                 }
             }
@@ -538,15 +544,18 @@ final class SpeechManager: NSObject, ObservableObject {
                 print("[Speech] Audio from the PC could not be played (\(error.localizedDescription)) – iPhone voice")
                 onVoiceNote?("Voice audio from the PC failed (\(error.localizedDescription)) – using the iPhone voice")
                 guard isCurrent(generation) else { return }
-                speakWithApple(fallbackText)
+                let formatted = SpeechTextFormatter.formatForEar(fallbackText, languageCode: languageCode)
+                speakWithApple(formatted.isEmpty ? fallbackText : formatted, generation: generation)
             }
         }
     }
 
     func stopSpeaking() {
         speechGeneration += 1
+        appleDirectSpeaking = false
         AudioDataPlayer.shared.stop()
         if appleSynthesizer.isSpeaking { appleSynthesizer.stopSpeaking(at: .immediate) }
+        if appleBufferSynthesizer.isSpeaking { appleBufferSynthesizer.stopSpeaking(at: .immediate) }
         isSpeaking = false
         AudioSessionManager.shared.endPlayback()
     }
@@ -571,7 +580,40 @@ final class SpeechManager: NSObject, ObservableObject {
         }
     }
 
-    private func speakWithApple(_ text: String) {
+    /// Renders Apple TTS into PCM buffers, runs it through `SpeechAudioChain` (80 Hz HPF, gentle de-ess,
+    /// −16 LUFS), and plays via `AudioDataPlayer`. Falls back to direct `speak()` if buffer capture fails.
+    private func speakWithApple(_ text: String, generation: Int) {
+        let utterance = AVSpeechUtterance(string: text)
+        utterance.voice = Self.bestVoice(for: languageCode)
+        utterance.rate = AVSpeechUtteranceDefaultSpeechRate
+
+        let collector = ApplePCMCollector()
+        appleBufferSynthesizer.write(utterance) { [weak self] buffer in
+            guard let pcm = buffer as? AVAudioPCMBuffer else { return }
+            if pcm.frameLength > 0 {
+                collector.append(pcm)
+                return
+            }
+            guard let captured = collector.finishOnce() else { return }
+            Task.detached(priority: .userInitiated) { [weak self] in
+                let wav = SpeechAudioChain.processToWAV(samples: captured.samples, sampleRate: captured.sampleRate)
+                await self?.finishAppleBufferPlayback(wav: wav, fallbackText: text, generation: generation)
+            }
+        }
+    }
+
+    private func finishAppleBufferPlayback(wav: Data, fallbackText: String, generation: Int) {
+        guard isCurrent(generation) else { return }
+        if wav.count > 44 {
+            play(wav)
+        } else {
+            speakWithAppleDirect(fallbackText)
+        }
+    }
+
+    /// Direct fallback if a specific iOS voice does not deliver PCM buffers via `write(_:toBufferCallback:)`
+    private func speakWithAppleDirect(_ text: String) {
+        appleDirectSpeaking = true
         prepareOutput()
         let utterance = AVSpeechUtterance(string: text)
         utterance.voice = Self.bestVoice(for: languageCode)
@@ -608,7 +650,40 @@ final class SpeechManager: NSObject, ObservableObject {
 
 extension SpeechManager: AVSpeechSynthesizerDelegate {
     nonisolated func speechSynthesizer(_ synthesizer: AVSpeechSynthesizer, didFinish utterance: AVSpeechUtterance) {
-        Task { @MainActor in self.finishSpeaking() }
+        Task { @MainActor in
+            guard self.appleDirectSpeaking else { return }
+            self.appleDirectSpeaking = false
+            self.finishSpeaking()
+        }
+    }
+}
+
+/// Thread-safe PCM accumulator for `AVSpeechSynthesizer.write(_:toBufferCallback:)` so Apple speech
+/// passes through the exact same `SpeechAudioChain` as Kokoro.
+private final class ApplePCMCollector: @unchecked Sendable {
+    private let lock = NSLock()
+    private var samples: [Float] = []
+    private var sampleRate: Double = 22_050
+    private var finished = false
+
+    func append(_ buffer: AVAudioPCMBuffer) {
+        let extracted = SpeechAudioChain.extractMonoFloatSamples(from: buffer)
+        guard !extracted.isEmpty else { return }
+        let rate = buffer.format.sampleRate
+        lock.lock()
+        if !finished {
+            if rate > 0 { sampleRate = rate }
+            samples.append(contentsOf: extracted)
+        }
+        lock.unlock()
+    }
+
+    func finishOnce() -> (samples: [Float], sampleRate: Double)? {
+        lock.lock()
+        defer { lock.unlock() }
+        guard !finished else { return nil }
+        finished = true
+        return (samples, sampleRate)
     }
 }
 

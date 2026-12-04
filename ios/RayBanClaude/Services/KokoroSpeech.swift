@@ -109,21 +109,19 @@ final class KokoroSpeech: ObservableObject {
         return ok
     }
 
-    /// Synthesize one piece of text → 24 kHz WAV. Throws if the model is not ready.
+    /// Synthesize one piece of text → 24 kHz WAV processed through the on-device cleanup chain
+    /// (optional Butler pitch shift, 80 Hz high-pass, gentle de-ess, −16 LUFS normalization).
     func synthesize(_ text: String, voice: String, speed: Double) async throws -> Data {
         guard let manager, state == .ready else { throw KokoroSpeechError.notReady }
         let clamped = min(max(speed, KokoroVoiceOption.speedRange.lowerBound), KokoroVoiceOption.speedRange.upperBound)
         try await Self.ensureBlend(for: voice)
         let cents = KokoroVoiceOption.pitchCents(for: voice)
-        guard cents != 0 else {
-            return try await manager.synthesize(text: text, voice: voice, speed: Float(clamped))
-        }
         let result = try await manager.synthesizeDetailed(text: text, voice: voice, speed: Float(clamped))
         let samples = result.samples
-        let sampleRate = result.sampleRate
-        // Pitch shift off the main thread (a few milliseconds per sentence)
-        return try await Task.detached(priority: .userInitiated) {
-            try PitchShifter.wav(samples: samples, sampleRate: sampleRate, cents: cents)
+        let sampleRate = Double(result.sampleRate)
+        // Offline AVAudioEngine cleanup chain (+ optional pitch shift) off the main thread
+        return await Task.detached(priority: .userInitiated) {
+            SpeechAudioChain.processToWAV(samples: samples, sampleRate: sampleRate, pitchCents: cents)
         }.value
     }
 
@@ -195,73 +193,9 @@ enum KokoroSpeechError: Error {
     case badVoicePack
 }
 
-/// Lowers (or raises) the pitch of synthesized speech without changing its speed,
-/// with Apple's time-pitch unit rendered offline, and wraps the result as 16-bit WAV.
+/// Delegates offline pitch shifting + audio cleanup to `SpeechAudioChain`.
 enum PitchShifter {
-    /// Render in pieces of this many frames
-    private static let chunkFrames: AVAudioFrameCount = 4096
-    /// Extra render time so the unit's internal delay doesn't cut off the last syllable
-    private static let tailSeconds = 0.15
-
     static func wav(samples: [Float], sampleRate: Int, cents: Float) throws -> Data {
-        let shifted = cents == 0 ? samples : try shift(samples, sampleRate: sampleRate, cents: cents)
-        return wavData(shifted, sampleRate: sampleRate)
-    }
-
-    private static func shift(_ samples: [Float], sampleRate: Int, cents: Float) throws -> [Float] {
-        guard !samples.isEmpty,
-              let format = AVAudioFormat(standardFormatWithSampleRate: Double(sampleRate), channels: 1),
-              let input = AVAudioPCMBuffer(pcmFormat: format, frameCapacity: AVAudioFrameCount(samples.count)),
-              let inputChannel = input.floatChannelData?[0] else { return samples }
-        input.frameLength = AVAudioFrameCount(samples.count)
-        for index in samples.indices { inputChannel[index] = samples[index] }
-
-        let engine = AVAudioEngine()
-        let player = AVAudioPlayerNode()
-        let pitch = AVAudioUnitTimePitch()
-        pitch.pitch = cents
-        engine.attach(player)
-        engine.attach(pitch)
-        engine.connect(player, to: pitch, format: format)
-        engine.connect(pitch, to: engine.mainMixerNode, format: format)
-        try engine.enableManualRenderingMode(.offline, format: format, maximumFrameCount: chunkFrames)
-        try engine.start()
-        defer {
-            player.stop()
-            engine.stop()
-        }
-        player.scheduleBuffer(input, completionHandler: nil)
-        player.play()
-
-        guard let chunk = AVAudioPCMBuffer(pcmFormat: engine.manualRenderingFormat, frameCapacity: chunkFrames) else {
-            return samples
-        }
-        let total = AVAudioFramePosition(samples.count) + AVAudioFramePosition(Double(sampleRate) * tailSeconds)
-        var output: [Float] = []
-        output.reserveCapacity(Int(total))
-        while engine.manualRenderingSampleTime < total {
-            let remaining = AVAudioFrameCount(total - engine.manualRenderingSampleTime)
-            let status = try engine.renderOffline(min(chunkFrames, remaining), to: chunk)
-            guard status == .success, let channel = chunk.floatChannelData?[0] else { break }
-            output.append(contentsOf: UnsafeBufferPointer(start: channel, count: Int(chunk.frameLength)))
-        }
-        return output.isEmpty ? samples : output
-    }
-
-    /// 16-bit mono PCM WAV
-    private static func wavData(_ samples: [Float], sampleRate: Int) -> Data {
-        var data = Data()
-        func append<T: FixedWidthInteger>(_ value: T) {
-            withUnsafeBytes(of: value.littleEndian) { data.append(contentsOf: $0) }
-        }
-        let byteCount = UInt32(samples.count * 2)
-        data.append(contentsOf: Array("RIFF".utf8)); append(UInt32(36) + byteCount)
-        data.append(contentsOf: Array("WAVEfmt ".utf8)); append(UInt32(16)); append(UInt16(1)); append(UInt16(1))
-        append(UInt32(sampleRate)); append(UInt32(sampleRate * 2)); append(UInt16(2)); append(UInt16(16))
-        data.append(contentsOf: Array("data".utf8)); append(byteCount)
-        for sample in samples {
-            append(Int16(max(-1, min(1, sample)) * Float(Int16.max)))
-        }
-        return data
+        SpeechAudioChain.processToWAV(samples: samples, sampleRate: Double(sampleRate), pitchCents: cents)
     }
 }
