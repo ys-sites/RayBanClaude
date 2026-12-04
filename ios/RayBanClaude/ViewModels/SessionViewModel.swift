@@ -2660,7 +2660,7 @@ final class SessionViewModel: ObservableObject {
         let cap1 = await capturePreparedPhoto(mode: .rack, modeLabel: "Rescan", preferHighRes: true)
         try? await Task.sleep(nanoseconds: 350_000_000)
         let cap2 = await capturePreparedPhoto(mode: .rack, modeLabel: "Rescan", preferHighRes: true)
-        let chosen: (data: Data, image: UIImage, captureId: UUID)?
+        let chosen: (data: Data, image: UIImage, captureId: UUID, source: FrameSourceType)?
         if let c1 = cap1, let c2 = cap2,
            let s1 = GrayThumbnail(c1.image, side: GrayThumbnail.sharpnessSide)?.sharpness,
            let s2 = GrayThumbnail(c2.image, side: GrayThumbnail.sharpnessSide)?.sharpness {
@@ -3128,7 +3128,7 @@ final class SessionViewModel: ObservableObject {
             announce("Adding to your closet needs your Claude API key under Settings, No PC, sir.")
             return
         }
-        let prepared: (data: Data, image: UIImage, captureId: UUID)?
+        let prepared: (data: Data, image: UIImage, captureId: UUID, source: FrameSourceType)?
         if rayBanManager.isRunning, let live = rayBanManager.latestScanImage ?? rayBanManager.latestImage {
             prepared = prepareAndRecordImage(live, mode: .closeUp, modeLabel: "Closet", fromGlasses: true)
         } else {
@@ -3197,7 +3197,7 @@ final class SessionViewModel: ObservableObject {
             announce("Looking up a manufacturer tag needs your Claude API key, sir.")
             return
         }
-        let prepared: (data: Data, image: UIImage, captureId: UUID)?
+        let prepared: (data: Data, image: UIImage, captureId: UUID, source: FrameSourceType)?
         if rayBanManager.isRunning, let live = rayBanManager.latestScanImage ?? rayBanManager.latestImage {
             prepared = prepareAndRecordImage(live, mode: .closeUp, modeLabel: "Tag", fromGlasses: true)
         } else {

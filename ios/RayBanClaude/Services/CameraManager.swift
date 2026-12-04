@@ -150,6 +150,7 @@ final class CameraManager: NSObject, ObservableObject, FrameSource {
         if value == lastCodeValue && now.timeIntervalSince(lastCodeTime) < codeDebounceInterval { return }
         lastCodeValue = value
         lastCodeTime = Date()
+        lastDetectedCode = DetectedCode(type: type, value: value, timestamp: now)
         UIImpactFeedbackGenerator(style: .medium).impactOccurred()
     }
 }

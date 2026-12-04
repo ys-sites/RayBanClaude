@@ -1182,6 +1182,8 @@ final class RayBanManager: NSObject, ObservableObject, FrameSource {
 
     private func handleUpdateRequirement(_ error: DeviceSessionError) async {
         guard error == .datAppOnTheGlassesUpdateRequired else { return }
+        // Never touch `Wearables.shared` before the SDK configured (simulator/CI).
+        guard WearablesSupport.isConfigured else { return }
         try? await wearables.openDATGlassesAppUpdate()
     }
 
