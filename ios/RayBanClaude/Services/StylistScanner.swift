@@ -363,7 +363,7 @@ struct StylistScanClient {
               calendarHint: String? = nil, apiKey: String,
               visualHints: String? = nil, useGazeCrop: Bool = true,
               headRollDegrees: Double? = nil) async throws -> ([StylistItem]?, DirectClaudeClient.Usage) {
-        let image = PrivacyImageProcessor.sanitizeForStorage(image)
+        let image = PrivacyImageProcessor.sanitizeForStorage(image, requireBlur: true)
         let prepared = useGazeCrop
             ? ImageTools.prepareEyeLevel(image, mode: .rack, headRollDegrees: headRollDegrees).cropped
             : ImageTools.normalizedUp(image)
@@ -1264,7 +1264,7 @@ final class StylistScanner: ObservableObject {
         Task { [weak self] in
             guard let self else { return }
             let rollDegrees = self.detector.currentHeadRollDegrees()
-            let image = PrivacyImageProcessor.sanitizeForStorage(image)
+            let image = PrivacyImageProcessor.sanitizeForStorage(image, requireBlur: true)
             let eyeLevel = ImageTools.prepareEyeLevel(image, mode: .rack, headRollDegrees: rollDegrees)
             // 1. Free on-device Apple Vision OCR gate on the calibrated eye-level gaze window first
             let gazeCrop = eyeLevel.cropped
@@ -1349,7 +1349,7 @@ final class StylistScanner: ObservableObject {
                 }
                 self.onScanPrepared?(sentEyeLevel, usedFallback)
                     if let items {
-                        await self.received(items, image: eyeLevel.cropped, eyeLevelCapture: sentEyeLevel,
+                        await self.received(items, image: sentEyeLevel.cropped, eyeLevelCapture: sentEyeLevel,
                                             usedFallback: usedFallback, thumb: compare, sentAt: sentAt)
                     }
                 }

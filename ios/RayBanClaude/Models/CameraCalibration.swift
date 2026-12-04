@@ -1,4 +1,5 @@
 import Foundation
+import Combine
 import CoreGraphics
 import UIKit
 import simd
@@ -159,10 +160,10 @@ struct CameraCalibration: Codable, Equatable, Sendable {
 
     /// Computes QR roll angle (degrees) from Vision topLeft & topRight corners (bottom-left origin).
     /// Positive degrees mean the QR code appears tilted clockwise in the image.
-    static func qrRollDegrees(visionTopLeft: CGPoint, visionTopRight: CGPoint) -> Double {
+    static func qrRollDegrees(visionTopLeft: CGPoint, visionTopRight: CGPoint, imageSize: CGSize = CGSize(width: 1, height: 1)) -> Double {
         let tl = visionPointToTopLeft(visionTopLeft)
         let tr = visionPointToTopLeft(visionTopRight)
-        return atan2(Double(tr.y - tl.y), Double(tr.x - tl.x)) * 180.0 / .pi
+        return atan2(Double((tr.y - tl.y) * imageSize.height), Double((tr.x - tl.x) * imageSize.width)) * 180.0 / .pi
     }
 
     /// Robust median gaze point and roll offset from N calibration samples (e.g. 5 still QR detections).

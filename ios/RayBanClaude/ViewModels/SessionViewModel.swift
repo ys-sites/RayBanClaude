@@ -943,6 +943,10 @@ final class SessionViewModel: ObservableObject {
             transcript[userMsgIndex].captureId = capId
         }
         let image = captured?.data
+        if wantsPhoto && captured == nil {
+            finishProcessing()
+            return
+        }
 
         if currentRoute == .direct {
             await sendDirect(text: text, image: image)
@@ -974,6 +978,7 @@ final class SessionViewModel: ObservableObject {
     /// and updates the Settings "Last scan crop" preview.
     private func prepareAndRecordImage(_ rawUI: UIImage, mode: GazeTargetMode, modeLabel: String,
                                        fromGlasses: Bool) -> (data: Data, image: UIImage, captureId: UUID)? {
+        let rawUI = PrivacyImageProcessor.sanitizeForStorage(ImageTools.normalizedUp(rawUI), requireBlur: true)
         let result: GazeCropResult
         if fromGlasses {
             result = ImageTools.prepareEyeLevel(
@@ -992,10 +997,10 @@ final class SessionViewModel: ObservableObject {
                 rollAppliedDegrees: 0
             )
         }
-        let safeCrop = PrivacyImageProcessor.sanitizeForStorage(result.cropped)
+        let safeCrop = PrivacyImageProcessor.sanitizeForStorage(result.cropped, requireBlur: true)
         guard let jpeg = ImageTools.jpeg(safeCrop, maxEdge: 1024, quality: 0.78) else { return nil }
         calibrationStore.recordLastScan(
-            full: PrivacyImageProcessor.sanitizeForStorage(result.originalOriented),
+            full: PrivacyImageProcessor.sanitizeForStorage(result.originalOriented, requireBlur: true),
             crop: safeCrop,
             gazeBox: result.normalizedBox,
             clampedHard: result.wasClampedHard
@@ -1026,8 +1031,8 @@ final class SessionViewModel: ObservableObject {
         if let frame = referenceFrame {
             let result = ImageTools.prepareEyeLevel(frame, mode: .rack, calibration: updated, headRollDegrees: nil)
             calibrationStore.recordLastScan(
-                full: PrivacyImageProcessor.sanitizeForStorage(result.originalOriented),
-                crop: PrivacyImageProcessor.sanitizeForStorage(result.cropped),
+                full: PrivacyImageProcessor.sanitizeForStorage(result.originalOriented, requireBlur: true),
+                crop: PrivacyImageProcessor.sanitizeForStorage(result.cropped, requireBlur: true),
                 gazeBox: result.normalizedBox,
                 clampedHard: result.wasClampedHard
             )
@@ -1490,8 +1495,8 @@ final class SessionViewModel: ObservableObject {
         scanner.onScanPrepared = { [weak self] eyeLevel, usedFallback in
             guard let self else { return }
             self.calibrationStore.recordLastScan(
-                full: PrivacyImageProcessor.sanitizeForStorage(eyeLevel.originalOriented),
-                crop: PrivacyImageProcessor.sanitizeForStorage(eyeLevel.cropped),
+                full: PrivacyImageProcessor.sanitizeForStorage(eyeLevel.originalOriented, requireBlur: true),
+                crop: PrivacyImageProcessor.sanitizeForStorage(eyeLevel.cropped, requireBlur: true),
                 gazeBox: eyeLevel.normalizedBox,
                 clampedHard: eyeLevel.wasClampedHard
             )
@@ -1904,8 +1909,8 @@ final class SessionViewModel: ObservableObject {
         scanner.onScanPrepared = { [weak self] eyeLevel, usedFallback in
             guard let self else { return }
             self.calibrationStore.recordLastScan(
-                full: PrivacyImageProcessor.sanitizeForStorage(eyeLevel.originalOriented),
-                crop: PrivacyImageProcessor.sanitizeForStorage(eyeLevel.cropped),
+                full: PrivacyImageProcessor.sanitizeForStorage(eyeLevel.originalOriented, requireBlur: true),
+                crop: PrivacyImageProcessor.sanitizeForStorage(eyeLevel.cropped, requireBlur: true),
                 gazeBox: eyeLevel.normalizedBox,
                 clampedHard: eyeLevel.wasClampedHard
             )

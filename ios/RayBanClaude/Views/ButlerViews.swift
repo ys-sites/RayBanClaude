@@ -41,6 +41,7 @@ struct TripJournalView: View {
             }
         }
         .listStyle(.insetGrouped)
+        .hudKeyboardDismissible()
         .navigationTitle("Trip journal")
     }
 
@@ -136,6 +137,7 @@ struct TripDetailView: View {
             }
         }
         .listStyle(.insetGrouped)
+        .hudKeyboardDismissible()
         .navigationTitle(trip.storeName)
     }
 }
@@ -303,6 +305,7 @@ struct UnifiedItemDetailView: View {
             }
         }
         .listStyle(.insetGrouped)
+        .hudKeyboardDismissible()
         .navigationTitle("Item")
     }
 }
@@ -343,6 +346,7 @@ struct MyStoresView: View {
             }
         }
         .listStyle(.insetGrouped)
+        .hudKeyboardDismissible()
         .navigationTitle("My stores")
     }
 }
@@ -374,6 +378,7 @@ struct ConditionMultipliersView: View {
                 }
             }
         }
+        .hudKeyboardDismissible()
         .navigationTitle("Condition multipliers")
         .navigationBarTitleDisplayMode(.inline)
         .onChange(of: multipliers) { _, updated in

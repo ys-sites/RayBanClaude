@@ -189,6 +189,7 @@ struct LikedItemsView: View {
             }
         }
         .listStyle(.insetGrouped)
+        .hudKeyboardDismissible()
         .navigationTitle("Liked items (\(store.items.count))")
         .hudList()
         .confirmationDialog("Delete all \(store.items.count) liked reference items?", isPresented: $confirmClear, titleVisibility: .visible) {
@@ -311,6 +312,7 @@ struct PriceEvidenceDetailView: View {
             }
         }
         .listStyle(.insetGrouped)
+        .hudKeyboardDismissible()
         .navigationTitle(title)
         .hudList()
     }

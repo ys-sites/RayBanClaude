@@ -522,7 +522,7 @@ final class RayBanManager: NSObject, ObservableObject, FrameSource {
     }
 
     private func takePhoto() async -> Data? {
-        guard let stream = camera?.stream, stream.state == .streaming else { return latestFrame }
+        guard let stream = camera?.stream, stream.state == .streaming else { return nil }
         photoWaiter?.resume(returning: nil)
         let photo: Data? = await withCheckedContinuation { continuation in
             photoWaiter = continuation
@@ -536,7 +536,7 @@ final class RayBanManager: NSObject, ObservableObject, FrameSource {
             }
         }
         // A photo from the glasses wins; the video frame is only the fallback
-        return photo ?? latestFrame
+        return photo
     }
 
     private func resolvePhoto(_ data: Data?) {

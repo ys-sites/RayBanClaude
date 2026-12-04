@@ -285,6 +285,7 @@ struct CameraCalibrationSettingsView: View {
 
     private func startLivePreview() {
         previewActive = true
+        try? rayBanManager.start()
         Task {
             let ok = await rayBanManager.beginScanning(detector: previewDetector, lowFrameRate: true)
             if !ok { previewActive = false }
@@ -305,77 +306,34 @@ struct GazePreviewCanvas: View {
     let rollDegrees: Double?
 
     var body: some View {
-        let appliedRoll = CameraCalibration.effectiveRollCorrectionDegrees(
-            headRollDegrees: rollDegrees,
-            rollOffsetDegrees: calibration.rollOffsetDegrees,
-            enabled: calibration.rollCorrectionEnabled
-        )
-        let rackBox = CameraCalibration.gazeWindowRect(
-            gaze: calibration.rackGaze,
-            fraction: calibration.cropFraction,
-            fullWidth: calibration.wideEyeLevel
-        ).rect
-
-        GeometryReader { geo in
-            ZStack {
-                Color.hudBackground
-
-                if let image {
-                    let displayImg = abs(appliedRoll) > 0.01 ? ImageTools.rotateLevel(image, degrees: appliedRoll) : ImageTools.normalizedUp(image)
-                    Image(uiImage: displayImg)
-                        .resizable()
-                        .scaledToFit()
-                        .opacity(0.45)
-                        .overlay {
-                            // Bright Rack gaze window cut-out
-                            GeometryReader { imgGeo in
-                                let w = imgGeo.size.width
-                                let h = imgGeo.size.height
-                                let rRect = CGRect(x: rackBox.origin.x * w, y: rackBox.origin.y * h,
-                                                   width: rackBox.width * w, height: rackBox.height * h)
-                                ZStack(alignment: .topLeading) {
-                                    Image(uiImage: displayImg)
-                                        .resizable()
-                                        .scaledToFit()
-                                        .frame(width: w, height: h)
-                                        .mask(
-                                            Rectangle()
-                                                .frame(width: rRect.width, height: rRect.height)
-                                                .position(x: rRect.midX, y: rRect.midY)
-                                        )
-                                    Rectangle()
-                                        .strokeBorder(Color.hudGold, lineWidth: 2)
-                                        .frame(width: rRect.width, height: rRect.height)
-                                        .position(x: rRect.midX, y: rRect.midY)
-                                }
-                            }
-                        }
-                } else {
-                    // Clean schematic frame when glasses camera is resting
-                    let aspectFrame = CGRect(x: geo.size.width * 0.22, y: 12,
-                                             width: geo.size.width * 0.56, height: geo.size.height - 24)
-                    ZStack(alignment: .topLeading) {
-                        RoundedRectangle(cornerRadius: 8)
-                            .fill(Color.hudSurface)
-                            .overlay(RoundedRectangle(cornerRadius: 8).strokeBorder(Color.hudLine, lineWidth: 1))
-                            .frame(width: aspectFrame.width, height: aspectFrame.height)
-                            .position(x: aspectFrame.midX, y: aspectFrame.midY)
-
-                        let rRect = CGRect(
-                            x: aspectFrame.minX + rackBox.origin.x * aspectFrame.width,
-                            y: aspectFrame.minY + rackBox.origin.y * aspectFrame.height,
-                            width: rackBox.width * aspectFrame.width,
-                            height: rackBox.height * aspectFrame.height
-                        )
-                        Rectangle()
-                            .fill(Color.hudGold.opacity(0.14))
-                            .overlay(Rectangle().strokeBorder(Color.hudGold, lineWidth: 1.5))
-                            .frame(width: rRect.width, height: rRect.height)
-                            .position(x: rRect.midX, y: rRect.midY)
-                    }
+        GeometryReader { geometry in
+            if let image {
+                let correction = CameraCalibration.effectiveRollCorrectionDegrees(headRollDegrees: rollDegrees, rollOffsetDegrees: calibration.rollOffsetDegrees, enabled: calibration.rollCorrectionEnabled)
+                let frame = ImageTools.rotateLevel(image, degrees: correction)
+                let scale = min(geometry.size.width / frame.size.width, geometry.size.height / frame.size.height)
+                let size = CGSize(width: frame.size.width * scale, height: frame.size.height * scale)
+                ZStack(alignment: .topLeading) {
+                    Image(uiImage: frame).resizable().frame(width: size.width, height: size.height).opacity(0.45)
+                    gazeBox(calibration.rackGaze, label: "Rack", color: .hudGold, size: size)
+                    gazeBox(calibration.closeUpGaze, label: "Close-up", color: .hudCyan, size: size)
                 }
+                .frame(width: size.width, height: size.height)
+                .position(x: geometry.size.width / 2, y: geometry.size.height / 2)
+            } else {
+                Text("Start the glasses preview to check both gaze windows")
+                    .font(.hudMono(12)).foregroundStyle(Color.hudMuted)
+                    .frame(maxWidth: .infinity, maxHeight: .infinity)
             }
         }
+        .background(Color.hudBackground)
+    }
+
+    private func gazeBox(_ gaze: CGPoint, label: String, color: Color, size: CGSize) -> some View {
+        let box = CameraCalibration.gazeWindowRect(gaze: gaze, fraction: calibration.cropFraction).rect
+        return Rectangle().strokeBorder(color, lineWidth: 2)
+            .overlay(alignment: .topLeading) { Text(label).font(.hudMono(10)).foregroundStyle(color).padding(3) }
+            .frame(width: box.width * size.width, height: box.height * size.height)
+            .position(x: box.midX * size.width, y: box.midY * size.height)
     }
 }
 

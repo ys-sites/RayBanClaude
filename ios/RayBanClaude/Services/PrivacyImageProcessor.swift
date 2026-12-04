@@ -19,8 +19,8 @@ enum PrivacyImageProcessor {
     }
 
     /// Detects faces on-device and blurs them before saving thumbnails to Finds, Shortlist, Closet, or Liked items.
-    static func sanitizeForStorage(_ image: UIImage) -> UIImage {
-        guard blurFacesEnabled else { return image }
+    static func sanitizeForStorage(_ image: UIImage, requireBlur: Bool = false) -> UIImage {
+        guard requireBlur || blurFacesEnabled else { return image }
         guard let cg = ImageTools.cgImage(of: image) else { return image }
         let faces = detectFaceRects(in: cg)
         guard !faces.isEmpty else { return image }

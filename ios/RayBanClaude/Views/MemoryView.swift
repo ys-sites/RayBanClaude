@@ -66,6 +66,7 @@ struct MemoryView: View {
             }
             .hudSection()
         }
+        .hudKeyboardDismissible()
         .navigationTitle("Memory")
         .hudList()
         .navigationBarTitleDisplayMode(.inline)
@@ -135,7 +136,8 @@ struct MemoryImportView: View {
                 .hudSection()
             }
             .hudList()
-            .navigationTitle("From the Claude app")
+            .hudKeyboardDismissible()
+        .navigationTitle("From the Claude app")
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
                 ToolbarItem(placement: .topBarLeading) { Button("Cancel") { dismiss() } }

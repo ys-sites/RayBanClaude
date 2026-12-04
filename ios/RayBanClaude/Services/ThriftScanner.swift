@@ -340,7 +340,7 @@ struct ThriftScanClient {
     func scan(image: UIImage, systemPrompt: String, apiKey: String,
               visualHints: String? = nil, useGazeCrop: Bool = true,
               headRollDegrees: Double? = nil) async throws -> (ThriftScanResult?, DirectClaudeClient.Usage) {
-        let image = PrivacyImageProcessor.sanitizeForStorage(image)
+        let image = PrivacyImageProcessor.sanitizeForStorage(image, requireBlur: true)
         let prepared = useGazeCrop
             ? ImageTools.prepareEyeLevel(image, mode: .rack, headRollDegrees: headRollDegrees).cropped
             : ImageTools.normalizedUp(image)
@@ -620,7 +620,7 @@ final class ThriftScanner: ObservableObject {
         Task { [weak self] in
             guard let self else { return }
             let rollDegrees = self.detector.currentHeadRollDegrees()
-            let image = PrivacyImageProcessor.sanitizeForStorage(image)
+            let image = PrivacyImageProcessor.sanitizeForStorage(image, requireBlur: true)
             let eyeLevel = ImageTools.prepareEyeLevel(image, mode: .rack, headRollDegrees: rollDegrees)
             // 1. Free on-device Apple Vision OCR gate on the calibrated eye-level gaze window first
             let gazeCrop = eyeLevel.cropped
@@ -689,7 +689,7 @@ final class ThriftScanner: ObservableObject {
                 }
                 self.onScanPrepared?(sentEyeLevel, usedFallback)
                 if let result {
-                    await self.evaluate(result, photo: eyeLevel.cropped, eyeLevelCapture: sentEyeLevel,
+                    await self.evaluate(result, photo: sentEyeLevel.cropped, eyeLevelCapture: sentEyeLevel,
                                         usedFallback: usedFallback, detectedSize: ocrTag.detectedSize ?? "",
                                         settings: current, marketplace: market)
                 }

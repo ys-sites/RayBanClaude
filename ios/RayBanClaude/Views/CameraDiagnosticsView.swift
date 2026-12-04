@@ -20,7 +20,7 @@ struct CameraDiagnosticsView: View {
                         switch capture {
                         case .success(let data):
                             if let raw = UIImage(data: data) {
-                                image = PrivacyImageProcessor.sanitizeForStorage(ImageTools.normalizedUp(raw))
+                                image = PrivacyImageProcessor.sanitizeForStorage(ImageTools.normalizedUp(raw), requireBlur: true)
                                 result = String(format: "%.2f seconds · %d × %d · orientation %d", Date().timeIntervalSince(began), raw.cgImage?.width ?? 0, raw.cgImage?.height ?? 0, raw.imageOrientation.rawValue)
                             }
                         case .failure(let failure):

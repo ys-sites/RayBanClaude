@@ -1,4 +1,5 @@
 import Foundation
+import Combine
 import UIKit
 import Vision
 import CoreImage
@@ -55,6 +56,7 @@ final class CameraCalibrationController: ObservableObject {
     private var lastSampleAt = Date.distantPast
     private var lastCapturedFrame: UIImage?
     private var busy = false
+    private var lastFrameIdentity: ObjectIdentifier?
 
     var speakLine: ((String) -> Void)?
     var onFinished: ((CameraCalibration, UIImage?) -> Void)?
@@ -74,6 +76,8 @@ final class CameraCalibrationController: ObservableObject {
 
     func start(rayBanManager: RayBanManager, existing: CameraCalibration) {
         stop(rayBanManager: rayBanManager)
+        lastFrameIdentity = nil
+        lastSampleAt = .distantPast
         rackSamples = []
         closeUpSamples = []
         lastDetectedPoint = nil
@@ -159,6 +163,14 @@ final class CameraCalibrationController: ObservableObject {
 
             if !busy, isStill, Date().timeIntervalSince(lastSampleAt) >= 0.30,
                let rawImage = rayBanManager.latestScanImage ?? rayBanManager.latestImage {
+                if let cg = rawImage.cgImage {
+                    let identity = ObjectIdentifier(cg)
+                    if identity == lastFrameIdentity {
+                        try? await Task.sleep(nanoseconds: pollInterval)
+                        continue
+                    }
+                    lastFrameIdentity = identity
+                }
                 busy = true
                 let upright = ImageTools.normalizedUp(rawImage)
                 let detection = await Task.detached(priority: .userInitiated) {
@@ -198,7 +210,7 @@ final class CameraCalibrationController: ObservableObject {
               let obs = request.results?.first(where: { $0.payloadStringValue == qrPayload }) else { return nil }
         let visionCenter = CGPoint(x: obs.boundingBox.midX, y: obs.boundingBox.midY)
         let topLeftCenter = CameraCalibration.visionPointToTopLeft(visionCenter)
-        let roll = CameraCalibration.qrRollDegrees(visionTopLeft: obs.topLeft, visionTopRight: obs.topRight)
+        let roll = CameraCalibration.qrRollDegrees(visionTopLeft: obs.topLeft, visionTopRight: obs.topRight, imageSize: uprightImage.size)
         return (center: topLeftCenter, rollDegrees: roll)
     }
 }

@@ -1,4 +1,5 @@
 import Foundation
+import Combine
 import UIKit
 
 // MARK: - On-Device Chat Image Capture Store (Prompt 12 Section 6)
@@ -72,8 +73,8 @@ final class ChatCaptureStore: ObservableObject {
         addToRecentStrip: Bool = false
     ) -> ChatCaptureItem {
         let id = UUID()
-        let safeFull = PrivacyImageProcessor.sanitizeForStorage(ImageTools.normalizedUp(fullImage))
-        let safeCrop = PrivacyImageProcessor.sanitizeForStorage(ImageTools.normalizedUp(cropImage))
+        let safeFull = PrivacyImageProcessor.sanitizeForStorage(ImageTools.normalizedUp(fullImage), requireBlur: true)
+        let safeCrop = PrivacyImageProcessor.sanitizeForStorage(ImageTools.normalizedUp(cropImage), requireBlur: true)
 
         let fullName = "\(id.uuidString)-full.jpg"
         let cropName = "\(id.uuidString)-crop.jpg"
