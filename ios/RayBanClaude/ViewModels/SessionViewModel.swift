@@ -78,7 +78,17 @@ final class SessionViewModel: ObservableObject {
     let styleStore = StyleProfileStore()
     let stylistStore = StylistStore()
     let stylistScanner = StylistScanner()
+    /// Price data sources (eBay Browse, SoldFetch, optional Google Vision)
+    let priceStore = PriceDataStore()
+    /// On-device visual reference library ("items like the ones I liked")
+    let likedStore = LikedItemsStore()
+    /// Opt-in EventKit calendar awareness (off by default, today & tomorrow only)
+    let calendarProvider = CalendarContextProvider()
     private let feedbackClient = StyleFeedbackClient()
+    private let quickScanClient = ThriftScanClient()
+    private var lastCalendarCheckAt: Date = .distantPast
+    /// Latest ad-hoc "price check" hit so "good call" / "save it" / "I bought it" right after stores its evidence
+    private var lastPriceCheckHit: ThriftScanner.Hit?
     /// Voice setup of the style profile: current question (nil = not running)
     @Published private(set) var interviewStep: Int?
     /// Setup paused (silence or "stop") – "set up my style profile" continues here
@@ -763,7 +773,10 @@ final class SessionViewModel: ObservableObject {
     /// No PC: directly to the Claude API; phone actions and photos run locally
     private func sendDirect(text: String, image: Data?) async {
         do {
-            let answer = try await directClient.ask(text, image: image, mode: promptMode, config: config,
+            // Optional local calendar outfit/timing context (today & tomorrow only; never sent to price APIs)
+            let calendarBlock = calendarProvider.chatContextBlock(for: text) ?? ""
+            let effectiveQuestion = calendarBlock + text
+            let answer = try await directClient.ask(effectiveQuestion, image: image, mode: promptMode, config: config,
                                                     memory: config.memoryEnabled ? memory.texts : nil) { [weak self] name, input in
                 await self?.executeDirectTool(name: name, input: input)
                     ?? DirectClaudeClient.ToolOutput(text: "App not available", isError: true)
@@ -1004,13 +1017,15 @@ final class SessionViewModel: ObservableObject {
 
     var isThriftMode: Bool { modeManager.activeMode.id == VisionMode.thrift.id }
 
-    /// The active mode as sent to Claude – Thrift mode carries the user's sizes, platform and cheat sheet
+    /// The active mode as sent to Claude – Thrift mode carries the user's sizes, platform, marketplace and cheat sheet
     private var promptMode: VisionMode {
-        if isThriftMode { return VisionMode.makeThrift(prompt: thriftStore.settings.chatPrompt) }
+        let market = priceStore.settings.marketplace
+        if isThriftMode { return VisionMode.makeThrift(prompt: thriftStore.settings.chatPrompt(marketplace: market)) }
         if isStylistMode {
             return VisionMode.makeStylist(prompt: StylistPrompts.chat(settings: stylistStore.settings,
                                                                       thrift: thriftStore.settings,
-                                                                      profile: styleStore.profile))
+                                                                      profile: styleStore.profile,
+                                                                      marketplace: market))
         }
         return modeManager.activeMode
     }
@@ -1029,11 +1044,28 @@ final class SessionViewModel: ObservableObject {
                 && (self.state == .standby || self.state == .idle)
         }
         scanner.settings = { [weak self] in self?.thriftStore.settings ?? ThriftSettings() }
+        scanner.marketplace = { [weak self] in self?.priceStore.settings.marketplace ?? .ebayCA }
+        scanner.budgetPerItem = { [weak self] in self?.styleStore.profile.budgetPerItem ?? 0 }
         scanner.apiKey = { [weak self] in self?.config.anthropicAPIKey ?? "" }
+        scanner.lookupPrice = { [weak self] brand, item, size, photo in
+            guard let self else { return PriceLookupBundle() }
+            return await self.priceStore.lookupPrice(brand: brand, item: item, size: size, image: photo)
+        }
+        scanner.identifyWithVision = { [weak self] photo in
+            guard let self else { return nil }
+            return await self.priceStore.identifyWithVision(image: photo)
+        }
+        scanner.matchLiked = { [weak self] photo in
+            guard let snapshot = self?.likedStore.snapshotForMatching(), !snapshot.isEmpty else { return nil }
+            return await Task.detached(priority: .utility) {
+                LikedItemsStore.match(image: photo, against: snapshot)
+            }.value
+        }
         scanner.onFrameSent = { [weak self] in
             if self?.thriftStore.settings.tickSound == true { Chime.shared.playTick() }
         }
-        scanner.onHit = { [weak self] result in self?.announceScanHit(result) }
+        scanner.onCalendarCheck = { [weak self] in self?.checkCalendarDuringScan(stylist: false) }
+        scanner.onHit = { [weak self] result, evidence in self?.announceScanHit(result, evidence: evidence) }
         scanner.onStop = { [weak self] reason in self?.thriftScanStopped(reason) }
 
         rayBanManager.$hingesOpen
@@ -1081,6 +1113,8 @@ final class SessionViewModel: ObservableObject {
                 self.rayBanManager.endScanning()
                 return
             }
+            self.priceStore.resetSessionCounts()
+            self.calendarProvider.resetSessionWarnings()
             self.thriftScanner.start()
             self.transcript.append(TranscriptMessage(role: .system, text: "🏷 Thrift mode on – scanning"))
             self.announce("Thrift mode on.", note: false)
@@ -1113,11 +1147,12 @@ final class SessionViewModel: ObservableObject {
     }
 
     /// Worth announcing (the scanner already checked confidence, minimum resale and repeats)
-    private func announceScanHit(_ result: ThriftScanResult) {
+    private func announceScanHit(_ result: ThriftScanResult, evidence: PriceEvidence?) {
         guard thriftScanner.isScanning, !isProcessing, !speechManager.isSpeaking,
               state == .standby || state == .idle else { return }
+        let tag = evidence?.displayRange ?? result.resale
         transcript.append(TranscriptMessage(role: .system,
-            text: "🏷 \(result.say)" + (result.resale.isEmpty ? "" : " (\(result.resale))")))
+            text: "🏷 \(result.say)" + (tag.isEmpty ? "" : " (\(tag))")))
         UINotificationFeedbackGenerator().notificationOccurred(.success)
         speechManager.stopListening()
         state = .speaking
@@ -1140,38 +1175,183 @@ final class SessionViewModel: ObservableObject {
         case .stop:
             transcript.append(TranscriptMessage(role: .user, text: text))
             if thriftScanner.isScanning { stopThriftScan() } else { announce("Thrift mode is already off.") }
-        case .goodCall, .badCall, .saveThat:
+        case .goodCall, .badCall, .saveThat, .boughtIt:
             guard isThriftMode else { return false }
             transcript.append(TranscriptMessage(role: .user, text: text))
             await saveThriftFind(command)
+        case .priceCheck:
+            guard isThriftMode, priceStore.settings.hasAnyPriceSource, config.hasDirectKey else { return false }
+            transcript.append(TranscriptMessage(role: .user, text: text))
+            await runLivePriceCheck(stylist: false)
         }
         return true
     }
 
     private func saveThriftFind(_ command: ThriftCommand) async {
         if command == .goodCall || command == .badCall {
-            guard let hit = thriftScanner.lastHit else {
+            guard let hit = thriftScanner.lastHit ?? lastPriceCheckHit else {
                 announce("There's no find to rate yet.")
                 return
             }
             let verdict: ThriftFind.Verdict = command == .goodCall ? .good : .bad
             thriftStore.addFind(brand: hit.result.brand, item: hit.result.item, resale: hit.result.resale,
-                                verdict: verdict, photo: hit.photo)
+                                verdict: verdict, photo: hit.photo,
+                                evidence: hit.evidence, verdictReason: hit.verdictReason)
+            if verdict == .good {
+                likedStore.add(brand: hit.result.brand, item: hit.result.item, color: "",
+                               action: .goodCall, photo: hit.photo)
+            }
             announce(verdict == .good ? "Saved as a good call." : "Saved as a bad call.")
             return
         }
-        // "Save that": the item in view now, labeled if it was just scanned
-        let recent = thriftScanner.lastScan.flatMap { Date().timeIntervalSince($0.date) < saveThatValidity ? $0 : nil }
-        var photo = rayBanManager.isRunning ? rayBanManager.latestImage : nil
+        // "Save that" / "I bought it": the item in view now (or the recent hit/price check)
+        let recent = [thriftScanner.lastHit, thriftScanner.lastScan, lastPriceCheckHit]
+            .compactMap { $0 }
+            .filter { Date().timeIntervalSince($0.date) < saveThatValidity * 2 }
+            .max { $0.date < $1.date }
+        var photo = recent?.photo ?? (rayBanManager.isRunning ? rayBanManager.latestImage : nil)
         if photo == nil, let data = await activeSource.capturePhoto() { photo = UIImage(data: data) }
-        if photo == nil { photo = recent?.photo }
         guard let photo else {
             announce("I couldn't get a picture to save.")
             return
         }
+        let isBought = command == .boughtIt
         thriftStore.addFind(brand: recent?.result.brand ?? "", item: recent?.result.item ?? "",
-                            resale: recent?.result.resale ?? "", verdict: .none, photo: photo)
-        announce("Saved.")
+                            resale: recent?.result.resale ?? "", verdict: isBought ? .bought : .none,
+                            photo: photo, evidence: recent?.evidence, verdictReason: recent?.verdictReason)
+        likedStore.add(brand: recent?.result.brand ?? "", item: recent?.result.item ?? "", color: "",
+                       action: isBought ? .bought : .saved, photo: photo)
+        announce(isBought ? "Saved to your bought items." : "Saved.")
+    }
+
+    /// Calendar time warnings while scanning (opt-in, today & tomorrow only, checked every 30 s)
+    private func checkCalendarDuringScan(stylist: Bool) {
+        guard calendarProvider.isEnabled else { return }
+        let now = Date()
+        guard now.timeIntervalSince(lastCalendarCheckAt) >= 30 else { return }
+        guard !isProcessing, !speechManager.isSpeaking, (state == .standby || state == .idle) else { return }
+        lastCalendarCheckAt = now
+        let prefix = stylist ? stylistStore.settings.addressPrefix : ""
+        guard let warning = calendarProvider.nextTimeWarning(addressPrefix: prefix, now: now) else { return }
+        transcript.append(TranscriptMessage(role: .system, text: "📅 \(warning)"))
+        announce(warning, note: false)
+    }
+
+    /// Direct "price check" command backed by eBay Browse + SoldFetch (with optional Google Vision brand fallback)
+    private func runLivePriceCheck(stylist: Bool) async {
+        guard !isProcessing else { return }
+        isProcessing = true
+        goIdle()
+        defer { finishProcessing() }
+
+        let market = priceStore.settings.marketplace
+        let thrift = thriftStore.settings
+        var brand = ""
+        var item = ""
+        var color = ""
+        var warning = ""
+        var tagPrice: Double?
+        var claudeLow: Double?
+        var claudeHigh: Double?
+        var photo: UIImage?
+
+        if stylist, let seen = stylistScanner.currentItem(),
+           !seen.item.brand.isEmpty, Date().timeIntervalSince(seen.lastSeen) < 15 {
+            brand = seen.item.brand
+            item = seen.item.item
+            color = seen.item.color
+            warning = seen.item.warning
+            tagPrice = seen.item.tagPrice
+            let range = PriceVerdict.parseRange(seen.item.resale)
+            claudeLow = range?.low
+            claudeHigh = range?.high
+            photo = seen.photo
+        } else if !stylist, let recent = thriftScanner.lastScan,
+                  !recent.result.brand.isEmpty, Date().timeIntervalSince(recent.date) < 15 {
+            brand = recent.result.brand
+            item = recent.result.item
+            warning = recent.result.conditionWarning
+            tagPrice = recent.result.tagPrice
+            let range = PriceVerdict.parseRange(recent.result.resale)
+            claudeLow = range?.low
+            claudeHigh = range?.high
+            photo = recent.photo
+        } else {
+            guard let data = await photoForQuestion(), let snapped = UIImage(data: data) else {
+                announce("I couldn't get a photo for a price check.")
+                return
+            }
+            photo = snapped
+            let prompt = thrift.scanPrompt(marketplace: market)
+            if let (firstRes, firstUsage) = try? await quickScanClient.scan(image: snapped, systemPrompt: prompt, apiKey: config.anthropicAPIKey) {
+                var res = firstRes
+                sessionUsage.add(firstUsage)
+                if thriftScanner.isScanning { thriftScanner.addUsage(firstUsage) }
+                if stylistScanner.isScanning { stylistScanner.addUsage(firstUsage) }
+                if let r = res, (r.brand.isEmpty || r.confidence < 0.65),
+                   let hints = await priceStore.identifyWithVision(image: snapped), !hints.isEmpty,
+                   let (refined, extra) = try? await quickScanClient.scan(image: snapped, systemPrompt: prompt,
+                                                                          apiKey: config.anthropicAPIKey,
+                                                                          visualHints: hints.promptHint) {
+                    sessionUsage.add(extra)
+                    if let refined { res = refined }
+                }
+                if let r = res {
+                    brand = r.brand
+                    item = r.item
+                    warning = r.conditionWarning
+                    tagPrice = r.tagPrice
+                    let range = PriceVerdict.parseRange(r.resale)
+                    claudeLow = range?.low
+                    claudeHigh = range?.high
+                }
+            }
+        }
+
+        guard !brand.isEmpty || !item.isEmpty else {
+            announce("I couldn't clearly identify the item to price-check.")
+            return
+        }
+
+        let bundle = await priceStore.lookupPrice(brand: brand, item: item, size: "", image: photo)
+        let liked: LikedMatch?
+        if let photo {
+            let snapshot = likedStore.snapshotForMatching()
+            liked = snapshot.isEmpty ? nil : await Task.detached(priority: .utility) {
+                LikedItemsStore.match(image: photo, against: snapshot)
+            }.value
+        } else {
+            liked = nil
+        }
+
+        let verdict = PriceVerdict.evaluate(PriceVerdict.Input(
+            brand: brand,
+            item: item,
+            color: color,
+            conditionWarning: warning,
+            soldEvidence: bundle.sold,
+            askingEvidence: bundle.asking,
+            claudeLow: claudeLow,
+            claudeHigh: claudeHigh,
+            thriftTagPrice: tagPrice,
+            minResale: thrift.minResale,
+            budgetPerItem: styleStore.profile.budgetPerItem,
+            likedHint: liked?.spokenHint,
+            currency: market.currencyCode
+        ))
+
+        let prefix = stylist ? stylistStore.settings.addressPrefix : ""
+        let spoken = verdict.spokenLine(prefix: prefix, brand: brand, item: item, color: color, likedHint: liked?.spokenHint)
+        if let photo {
+            let scanResult = ThriftScanResult(hit: verdict.call != .skip, confidence: 0.9, brand: brand, item: item,
+                                              resale: verdict.evidence.displayRange, tagPrice: tagPrice,
+                                              conditionWarning: warning, say: spoken)
+            lastPriceCheckHit = ThriftScanner.Hit(result: scanResult, photo: photo, date: Date(),
+                                                  evidence: verdict.evidence, verdictReason: verdict.reason)
+        }
+        transcript.append(TranscriptMessage(role: .assistant,
+            text: "\(spoken)\n(\(verdict.evidence.detailLine) · \(verdict.call.rawValue): \(verdict.reason))"))
+        speak(spoken, audioPath: nil)
     }
 
     // MARK: - Stylist
@@ -1194,10 +1374,28 @@ final class SessionViewModel: ObservableObject {
         scanner.settings = { [weak self] in self?.stylistStore.settings ?? StylistSettings() }
         scanner.thrift = { [weak self] in self?.thriftStore.settings ?? ThriftSettings() }
         scanner.profile = { [weak self] in self?.styleStore.profile ?? StyleProfile() }
+        scanner.marketplace = { [weak self] in self?.priceStore.settings.marketplace ?? .ebayCA }
+        scanner.calendarHint = { [weak self] in self?.calendarProvider.scanHint() }
+        scanner.hasRealPriceSources = { [weak self] in self?.priceStore.settings.hasAnyPriceSource ?? false }
         scanner.apiKey = { [weak self] in self?.config.anthropicAPIKey ?? "" }
+        scanner.lookupPrice = { [weak self] brand, item, size, photo in
+            guard let self else { return PriceLookupBundle() }
+            return await self.priceStore.lookupPrice(brand: brand, item: item, size: size, image: photo)
+        }
+        scanner.identifyWithVision = { [weak self] photo in
+            guard let self else { return nil }
+            return await self.priceStore.identifyWithVision(image: photo)
+        }
+        scanner.matchLiked = { [weak self] photo in
+            guard let snapshot = self?.likedStore.snapshotForMatching(), !snapshot.isEmpty else { return nil }
+            return await Task.detached(priority: .utility) {
+                LikedItemsStore.match(image: photo, against: snapshot)
+            }.value
+        }
         scanner.onFrameSent = { [weak self] in
             if self?.thriftStore.settings.tickSound == true { Chime.shared.playTick() }
         }
+        scanner.onCalendarCheck = { [weak self] in self?.checkCalendarDuringScan(stylist: true) }
         scanner.onRemark = { [weak self] remark in self?.speakStylistRemark(remark) }
         scanner.onNote = { [weak self] note in
             self?.transcript.append(TranscriptMessage(role: .system, text: "🛍 \(note)"))
@@ -1235,6 +1433,14 @@ final class SessionViewModel: ObservableObject {
                 self?.syncThriftSizes(from: profile)
                 self?.stylistScanner.refreshPrompt()
             }
+            .store(in: &cancellables)
+        priceStore.$settings
+            .dropFirst()
+            .sink { [weak self] _ in self?.stylistScanner.refreshPrompt() }
+            .store(in: &cancellables)
+        calendarProvider.$isEnabled
+            .dropFirst()
+            .sink { [weak self] _ in self?.stylistScanner.refreshPrompt() }
             .store(in: &cancellables)
         migrateThriftSizes()
     }
@@ -1298,6 +1504,8 @@ final class SessionViewModel: ObservableObject {
                 return
             }
             self.stylistStore.startTrip()
+            self.priceStore.resetSessionCounts()
+            self.calendarProvider.resetSessionWarnings()
             self.stylistScanner.start()
             self.transcript.append(TranscriptMessage(role: .system,
                 text: "🛍 Stylist scan on – \(self.stylistScanner.effectiveSpeed.shortLabel)"))
@@ -1340,6 +1548,9 @@ final class SessionViewModel: ObservableObject {
 
     /// - Returns: true if handled (otherwise the text goes to Claude as a normal question)
     private func handleStylistCommand(_ command: StylistCommand, text: String) async -> Bool {
+        if command == .priceCheck, !(priceStore.settings.hasAnyPriceSource && config.hasDirectKey) {
+            return false
+        }
         let settings = stylistStore.settings
         transcript.append(TranscriptMessage(role: .user, text: text))
         switch command {
@@ -1350,7 +1561,11 @@ final class SessionViewModel: ObservableObject {
         case .stop:
             if stylistScanner.isScanning { stopStylistScan() } else { announce("The stylist isn't scanning right now.") }
         case .saveIt:
-            await saveToShortlist()
+            await saveToShortlist(bought: false)
+        case .boughtIt:
+            await saveToShortlist(bought: true)
+        case .priceCheck:
+            await runLivePriceCheck(stylist: true)
         case .whereWasIt:
             announce(whereWasIt(), note: false)
         case .readShortlist:
@@ -1368,16 +1583,34 @@ final class SessionViewModel: ObservableObject {
         return true
     }
 
-    private func saveToShortlist() async {
+    private func saveToShortlist(bought: Bool) async {
         let seen = stylistScanner.currentItem()
-        var photo = seen?.photo
+        let recentPrice = lastPriceCheckHit.flatMap { Date().timeIntervalSince($0.date) < saveThatValidity * 2 ? $0 : nil }
+        var photo = seen?.photo ?? recentPrice?.photo
         if photo == nil, rayBanManager.isRunning { photo = rayBanManager.latestImage }
         if photo == nil, let data = await activeSource.capturePhoto() { photo = UIImage(data: data) }
         let item = seen?.item
-        let entry = stylistStore.add(brand: item?.brand ?? "", item: item?.item ?? "", color: item?.color ?? "",
-                                     location: item?.location ?? "", resale: item?.resale ?? "", photo: photo)
-        transcript.append(TranscriptMessage(role: .system, text: "🛍 Shortlist: \(entry.title)"))
-        announce(stylistStore.settings.polite(item == nil ? "Saved" : "Put aside"), note: false)
+        let brand = item?.brand ?? recentPrice?.result.brand ?? ""
+        let itemName = item?.item ?? recentPrice?.result.item ?? ""
+        let color = item?.color ?? ""
+        let location = item?.location ?? ""
+        let resale = item?.resale ?? recentPrice?.result.resale ?? ""
+        let evidence = seen?.evidence ?? recentPrice?.evidence
+        let reason = seen?.verdictReason ?? recentPrice?.verdictReason
+
+        let entry = stylistStore.add(brand: brand, item: itemName, color: color,
+                                     location: location, resale: resale, photo: photo,
+                                     evidence: evidence, verdictReason: reason)
+        if bought {
+            thriftStore.addFind(brand: brand, item: itemName, resale: resale, verdict: .bought,
+                                photo: photo, evidence: evidence, verdictReason: reason)
+        }
+        likedStore.add(brand: brand, item: itemName, color: color,
+                       action: bought ? .bought : .saved, photo: photo)
+        transcript.append(TranscriptMessage(role: .system,
+            text: bought ? "🛍 Bought: \(entry.title)" : "🛍 Shortlist: \(entry.title)"))
+        let label = bought ? "Noted, added to your bought items" : (item == nil ? "Saved" : "Put aside")
+        announce(stylistStore.settings.polite(label), note: false)
     }
 
     private func whereWasIt() -> String {
@@ -1538,8 +1771,12 @@ final class SessionViewModel: ObservableObject {
                   let data = try? Data(contentsOf: url) else { continue }
             photos[file] = data
         }
+        for (file, data) in likedStore.photoData() {
+            photos[file] = data
+        }
         let backup = StyleBackup(profile: styleStore.profile, stylist: stylistStore.settings,
-                                 shortlist: stylistStore.shortlist, finds: thriftStore.finds, photos: photos)
+                                 shortlist: stylistStore.shortlist, finds: thriftStore.finds,
+                                 likedItems: likedStore.items, photos: photos)
         return try backup.write()
     }
 
@@ -1552,7 +1789,11 @@ final class SessionViewModel: ObservableObject {
         stylistStore.settings = settings
         stylistStore.merge(backup.shortlist, photos: backup.photos)
         thriftStore.merge(backup.finds, photos: backup.photos)
-        return "Restored your style profile, \(backup.shortlist.count) shortlist items and \(backup.finds.count) finds."
+        let likedCount = backup.likedItems?.count ?? 0
+        if let liked = backup.likedItems {
+            likedStore.merge(liked, photos: backup.photos)
+        }
+        return "Restored your style profile, \(backup.shortlist.count) shortlist items, \(backup.finds.count) finds and \(likedCount) liked items."
     }
 
     // MARK: - History

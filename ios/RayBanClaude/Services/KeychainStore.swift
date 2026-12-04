@@ -10,6 +10,10 @@ enum KeychainStore {
         case channelToken
         case elevenLabsAPIKey
         case anthropicAPIKey
+        case ebayClientId
+        case ebayClientSecret
+        case soldFetchAPIKey
+        case googleVisionAPIKey
     }
 
     static func get(_ key: Key) -> String {

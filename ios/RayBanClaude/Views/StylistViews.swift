@@ -6,8 +6,9 @@ private let stylistGold = Color(rgb: 0xC8A24A)
 
 enum StylistFormat {
     @MainActor
-    static func scanLine(_ scanner: StylistScanner) -> String {
-        "Scans \(scanner.scanCount) · searches \(scanner.searchCount) · about $\(String(format: "%.2f", scanner.costSoFar))"
+    static func scanLine(_ scanner: StylistScanner, priceLookups: Int = 0) -> String {
+        let lookups = scanner.searchCount + priceLookups
+        return "Scans \(scanner.scanCount) · lookups \(lookups) · about $\(String(format: "%.2f", scanner.costSoFar))"
     }
 }
 
@@ -18,6 +19,7 @@ struct StylistScanBar: View {
     @ObservedObject var scanner: StylistScanner
     @ObservedObject var modeManager: ModeManager
     @ObservedObject var store: StylistStore
+    @ObservedObject var priceStore: PriceDataStore
 
     var body: some View {
         if modeManager.activeMode.id == VisionMode.stylist.id {
@@ -46,7 +48,7 @@ struct StylistScanBar: View {
                             .textCase(.uppercase)
                             .foregroundStyle(stylistGold)
                             .lineLimit(1)
-                        Text(StylistFormat.scanLine(scanner))
+                        Text(StylistFormat.scanLine(scanner, priceLookups: priceStore.totalLookups))
                             .font(.hudMono(10))
                             .foregroundStyle(Color.hudMuted)
                             .monospacedDigit()
@@ -72,6 +74,7 @@ struct StylistSettingsSection: View {
     @ObservedObject var store: StylistStore
     @ObservedObject var scanner: StylistScanner
     @ObservedObject var styleStore: StyleProfileStore
+    @ObservedObject var priceStore: PriceDataStore
     @ObservedObject private var kokoro = KokoroSpeech.shared
 
     @State private var shareItems: [URL]?
@@ -117,8 +120,8 @@ struct StylistSettingsSection: View {
                 Text("Same as my main voice").tag("")
                 ForEach(KokoroVoiceOption.all) { Text($0.name).tag($0.id) }
             }
-            LabeledContent("This scan", value: StylistFormat.scanLine(scanner))
-            Button("Export profile, shortlist and finds", systemImage: "square.and.arrow.up") {
+            LabeledContent("This scan", value: StylistFormat.scanLine(scanner, priceLookups: priceStore.totalLookups))
+            Button("Export profile, shortlist, finds and liked items", systemImage: "square.and.arrow.up") {
                 do {
                     shareItems = [try viewModel.exportStyleBackup()]
                 } catch {
@@ -324,19 +327,32 @@ struct ShortlistView: View {
                     .foregroundStyle(Color.hudMuted)
             }
             ForEach(store.shortlist) { entry in
-                HStack(spacing: 12) {
-                    ShortlistThumbnail(url: store.photoURL(for: entry))
-                    VStack(alignment: .leading, spacing: 3) {
-                        Text(entry.title).font(.headline)
-                        if !entry.location.isEmpty {
-                            Text(entry.location).font(.subheadline).foregroundStyle(Color.hudMuted)
+                NavigationLink {
+                    PriceEvidenceDetailView(
+                        title: entry.title,
+                        resale: entry.resale,
+                        verdictReason: entry.verdictReason,
+                        evidence: entry.priceEvidence,
+                        photoURL: store.photoURL(for: entry)
+                    )
+                } label: {
+                    HStack(spacing: 12) {
+                        ShortlistThumbnail(url: store.photoURL(for: entry))
+                        VStack(alignment: .leading, spacing: 3) {
+                            Text(entry.title).font(.headline)
+                            if !entry.location.isEmpty {
+                                Text(entry.location).font(.subheadline).foregroundStyle(Color.hudMuted)
+                            }
+                            if let ev = entry.priceEvidence {
+                                Text(ev.displayRange).font(.subheadline).foregroundStyle(Color.hudGold)
+                                Text(ev.detailLine).font(.caption2).foregroundStyle(Color.hudMuted).lineLimit(1)
+                            } else if !entry.resale.isEmpty {
+                                Text(entry.resale).font(.subheadline).foregroundStyle(Color.hudGold)
+                            }
+                            Text(entry.date.formatted(date: .abbreviated, time: .shortened))
+                                .font(.caption)
+                                .foregroundStyle(Color.hudMuted)
                         }
-                        if !entry.resale.isEmpty {
-                            Text(entry.resale).font(.subheadline).foregroundStyle(Color.hudGold)
-                        }
-                        Text(entry.date.formatted(date: .abbreviated, time: .shortened))
-                            .font(.caption)
-                            .foregroundStyle(Color.hudMuted)
                     }
                 }
             }

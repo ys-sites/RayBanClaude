@@ -32,6 +32,10 @@
 	<string>For “Remind me tomorrow at 9 to …”, RayBan Claude creates entries in your Reminders app.</string>
 	<key>NSRemindersUsageDescription</key>
 	<string>For “Remind me tomorrow at 9 to …”, RayBan Claude creates entries in your Reminders app.</string>
+	<key>NSCalendarsFullAccessUsageDescription</key>
+	<string>Optional (off by default): lets RayBan Claude warn you before upcoming events while shopping and suggest outfits for events today or tomorrow. Calendar data is never sent to price APIs or web search.</string>
+	<key>NSCalendarsUsageDescription</key>
+	<string>Optional (off by default): lets RayBan Claude warn you before upcoming events while shopping and suggest outfits for events today or tomorrow. Calendar data is never sent to price APIs or web search.</string>
 	<key>NSPhotoLibraryAddUsageDescription</key>
 	<string>For “Take a photo”, RayBan Claude saves the glasses' photo to your photo library.</string>
 	<key>NSLocationWhenInUseUsageDescription</key>

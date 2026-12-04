@@ -453,6 +453,9 @@ struct ShortlistEntry: Codable, Identifiable, Hashable {
     var location: String
     var resale: String
     var photoFile: String?
+    /// Real or estimated market evidence and eBay links from Upgrade 4
+    var priceEvidence: PriceEvidence?
+    var verdictReason: String?
 
     var title: String {
         let text = [color, brand, item].filter { !$0.isEmpty }.joined(separator: " ")
@@ -507,8 +510,10 @@ final class StylistStore: ObservableObject {
     }
 
     @discardableResult
-    func add(brand: String, item: String, color: String, location: String, resale: String, photo: UIImage?) -> ShortlistEntry {
-        var entry = ShortlistEntry(tripId: tripId, brand: brand, item: item, color: color, location: location, resale: resale)
+    func add(brand: String, item: String, color: String, location: String, resale: String, photo: UIImage?,
+             evidence: PriceEvidence? = nil, verdictReason: String? = nil) -> ShortlistEntry {
+        var entry = ShortlistEntry(tripId: tripId, brand: brand, item: item, color: color, location: location,
+                                   resale: resale, priceEvidence: evidence, verdictReason: verdictReason)
         if let photo, let dir = directory, let jpeg = ImageTools.jpeg(photo, maxEdge: Self.thumbnailEdge, quality: 0.7) {
             let file = "\(entry.id.uuidString).jpg"
             if (try? jpeg.write(to: dir.appendingPathComponent(file), options: .atomic)) != nil { entry.photoFile = file }
@@ -575,6 +580,8 @@ struct StyleBackup: Codable {
     var stylist: StylistSettings
     var shortlist: [ShortlistEntry]
     var finds: [ThriftFind]
+    /// On-device liked/bought reference items (optional so v1 backups still import cleanly)
+    var likedItems: [LikedItem]?
     /// Photo file name → JPEG
     var photos: [String: Data]
 
@@ -626,6 +633,16 @@ struct StyleBackup: Codable {
             clean.resale = trim(find.resale)
             if let file = find.photoFile, !isPhotoName(file) { clean.photoFile = nil }
             return clean
+        }
+        if let liked = backup.likedItems {
+            backup.likedItems = liked.map { item in
+                var clean = item
+                clean.brand = trim(item.brand)
+                clean.item = trim(item.item)
+                clean.color = trim(item.color)
+                if let file = item.photoFile, !isPhotoName(file) { clean.photoFile = nil }
+                return clean
+            }
         }
         return backup
     }

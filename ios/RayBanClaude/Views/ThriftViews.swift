@@ -7,6 +7,7 @@ struct ThriftScanBar: View {
     @ObservedObject var viewModel: SessionViewModel
     @ObservedObject var scanner: ThriftScanner
     @ObservedObject var modeManager: ModeManager
+    @ObservedObject var priceStore: PriceDataStore
 
     private let green = Color(rgb: 0x16A34A)
 
@@ -37,7 +38,7 @@ struct ThriftScanBar: View {
                             .font(.hudMono(11, weight: .semibold))
                             .textCase(.uppercase)
                             .foregroundStyle(green)
-                        Text(ThriftFormat.scanLine(scanner))
+                        Text(ThriftFormat.scanLine(scanner, lookups: priceStore.totalLookups))
                             .font(.hudMono(10))
                             .foregroundStyle(Color.hudMuted)
                             .monospacedDigit()
@@ -78,8 +79,8 @@ private struct ScanningIndicator: View {
 
 enum ThriftFormat {
     @MainActor
-    static func scanLine(_ scanner: ThriftScanner) -> String {
-        "Scans: \(scanner.scanCount) · about $\(String(format: "%.2f", scanner.costSoFar))"
+    static func scanLine(_ scanner: ThriftScanner, lookups: Int = 0) -> String {
+        "Scans \(scanner.scanCount) · lookups \(lookups) · about $\(String(format: "%.2f", scanner.costSoFar))"
     }
 }
 
@@ -88,11 +89,12 @@ enum ThriftFormat {
 struct ThriftSettingsSection: View {
     @ObservedObject var store: ThriftStore
     @ObservedObject var scanner: ThriftScanner
+    @ObservedObject var priceStore: PriceDataStore
 
     var body: some View {
         Section {
             Stepper(value: $store.settings.minResale, in: ThriftSettings.minResaleRange, step: 5) {
-                LabeledContent("Minimum resale", value: "$\(store.settings.minResale)")
+                LabeledContent("Minimum resale", value: "\(priceStore.settings.marketplace.currencySymbol)\(store.settings.minResale)")
             }
             // Sizes are edited in Settings → Stylist → Style profile (one place for both modes)
             LabeledContent("Your sizes", value: store.settings.sizesText ?? "Set in Style profile")
@@ -102,7 +104,7 @@ struct ThriftSettingsSection: View {
             Stepper(value: $store.settings.costLimit, in: ThriftSettings.costLimitRange, step: 0.10) {
                 LabeledContent("Session cost limit", value: String(format: "$%.2f", store.settings.costLimit))
             }
-            LabeledContent("This scan", value: ThriftFormat.scanLine(scanner))
+            LabeledContent("This scan", value: ThriftFormat.scanLine(scanner, lookups: priceStore.totalLookups))
             Toggle("Tick when a frame is sent", isOn: $store.settings.tickSound)
             NavigationLink {
                 ThriftCheatSheetView(store: store)
@@ -225,16 +227,29 @@ struct ThriftFindsView: View {
                     .foregroundStyle(Color.hudMuted)
             }
             ForEach(store.finds) { find in
-                HStack(spacing: 12) {
-                    FindThumbnail(url: store.photoURL(for: find))
-                    VStack(alignment: .leading, spacing: 3) {
-                        Text(title(for: find)).font(.headline)
-                        if !find.resale.isEmpty {
-                            Text(find.resale).font(.subheadline).foregroundStyle(Color.hudGold)
+                NavigationLink {
+                    PriceEvidenceDetailView(
+                        title: title(for: find),
+                        resale: find.resale,
+                        verdictReason: find.verdictReason,
+                        evidence: find.priceEvidence,
+                        photoURL: store.photoURL(for: find)
+                    )
+                } label: {
+                    HStack(spacing: 12) {
+                        FindThumbnail(url: store.photoURL(for: find))
+                        VStack(alignment: .leading, spacing: 3) {
+                            Text(title(for: find)).font(.headline)
+                            if let ev = find.priceEvidence {
+                                Text(ev.displayRange).font(.subheadline).foregroundStyle(Color.hudGold)
+                                Text(ev.detailLine).font(.caption2).foregroundStyle(Color.hudMuted).lineLimit(1)
+                            } else if !find.resale.isEmpty {
+                                Text(find.resale).font(.subheadline).foregroundStyle(Color.hudGold)
+                            }
+                            Text("\(find.verdict.label) · \(find.date.formatted(date: .abbreviated, time: .shortened))")
+                                .font(.caption)
+                                .foregroundStyle(verdictColor(find.verdict))
                         }
-                        Text("\(find.verdict.label) · \(find.date.formatted(date: .abbreviated, time: .shortened))")
-                            .font(.caption)
-                            .foregroundStyle(verdictColor(find.verdict))
                     }
                 }
             }
@@ -266,6 +281,7 @@ struct ThriftFindsView: View {
         switch verdict {
         case .good: return .hudOK
         case .bad: return .hudBad
+        case .bought: return .hudGold
         case .none: return .hudMuted
         }
     }

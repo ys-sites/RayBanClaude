@@ -23,9 +23,13 @@ struct SettingsView: View {
                     directSection
                     memorySection
                     modesSection
-                    ThriftSettingsSection(store: viewModel.thriftStore, scanner: viewModel.thriftScanner)
+                    ThriftSettingsSection(store: viewModel.thriftStore, scanner: viewModel.thriftScanner,
+                                          priceStore: viewModel.priceStore)
                     StylistSettingsSection(viewModel: viewModel, store: viewModel.stylistStore,
-                                           scanner: viewModel.stylistScanner, styleStore: viewModel.styleStore)
+                                           scanner: viewModel.stylistScanner, styleStore: viewModel.styleStore,
+                                           priceStore: viewModel.priceStore)
+                    PriceDataSettingsSection(store: viewModel.priceStore, likedStore: viewModel.likedStore,
+                                             calendar: viewModel.calendarProvider)
                     cameraSection
                     rayBanSection
                     voiceSection
