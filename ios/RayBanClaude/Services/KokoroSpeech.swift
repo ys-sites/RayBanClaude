@@ -109,48 +109,107 @@ final class KokoroSpeech: ObservableObject {
         return ok
     }
 
-    /// Synthesize one piece of text → 24 kHz WAV processed through the on-device cleanup chain
-    /// (optional Butler pitch shift, 80 Hz high-pass, gentle de-ess, −16 LUFS normalization).
-    func synthesize(_ text: String, voice: String, speed: Double) async throws -> Data {
+    /// Synthesize one piece of text → 24 kHz WAV processed through the preset's delivery planner
+    /// and on-device mastering chain (formant-preserving pitch, warm-editorial EQ, de-ess, −16 LUFS).
+    /// - Parameters:
+    ///   - isFirstChunk: Adds subtle lead-in breath only on the opening streamed chunk.
+    ///   - leadingPauseMs: Optional inter-sentence pause prepended to streamed continuation chunks.
+    func synthesize(_ text: String, voice: String, speed: Double,
+                    isFirstChunk: Bool = true, leadingPauseMs: Int = 0) async throws -> Data {
         guard let manager, state == .ready else { throw KokoroSpeechError.notReady }
-        let clamped = min(max(speed, KokoroVoiceOption.speedRange.lowerBound), KokoroVoiceOption.speedRange.upperBound)
+        let preset = JarvisVoicePreset.preset(for: voice)
+        let calibratedBase = speed * (preset?.defaultSpeed ?? 1.0)
+        let clamped = min(max(calibratedBase, KokoroVoiceOption.speedRange.lowerBound), KokoroVoiceOption.speedRange.upperBound)
         try await Self.ensureBlend(for: voice)
-        let cents = KokoroVoiceOption.pitchCents(for: voice)
-        let result = try await manager.synthesizeDetailed(text: text, voice: voice, speed: Float(clamped))
-        let samples = result.samples
-        let sampleRate = Double(result.sampleRate)
-        // Offline AVAudioEngine cleanup chain (+ optional pitch shift) off the main thread
+
+        let cents = preset?.pitch.cents ?? 0
+        let profile = preset?.audioProfile ?? .standard
+        let timing = preset?.timing ?? .off
+
+        var assembled: [Float] = []
+        var sampleRate: Double = 24_000
+
+        if timing.enabled {
+            let segments = JarvisDeliveryPlanner.plan(text: text, baseSpeed: clamped, timing: timing)
+            guard !segments.isEmpty else { return Data() }
+            let leadMs = isFirstChunk ? timing.leadInMs : leadingPauseMs
+            var addedLead = false
+            for seg in segments {
+                try Task.checkCancellation()
+                let result = try await manager.synthesizeDetailed(text: seg.text, voice: voice, speed: Float(seg.speed))
+                sampleRate = Double(result.sampleRate)
+                if !addedLead {
+                    addedLead = true
+                    if leadMs > 0 {
+                        assembled.append(contentsOf: [Float](repeating: 0, count: Int(sampleRate * Double(leadMs) / 1000.0)))
+                    }
+                }
+                let trimmed = JarvisDeliveryPlanner.trimSilence(result.samples, sampleRate: sampleRate,
+                                                                threshold: timing.trimThreshold, padMs: timing.trimPadMs)
+                let faded = JarvisDeliveryPlanner.applyCosineFades(trimmed, sampleRate: sampleRate, fadeMs: timing.fadeMs)
+                assembled.append(contentsOf: faded)
+                if seg.gapAfterMs > 0 {
+                    assembled.append(contentsOf: [Float](repeating: 0, count: Int(sampleRate * Double(seg.gapAfterMs) / 1000.0)))
+                }
+            }
+        } else {
+            let result = try await manager.synthesizeDetailed(text: text, voice: voice, speed: Float(clamped))
+            sampleRate = Double(result.sampleRate)
+            if leadingPauseMs > 0 {
+                assembled.append(contentsOf: [Float](repeating: 0, count: Int(sampleRate * Double(leadingPauseMs) / 1000.0)))
+            }
+            assembled.append(contentsOf: result.samples)
+        }
+
+        guard !assembled.isEmpty else { return Data() }
+        let finalSamples = assembled
+        let finalRate = sampleRate
+        // Offline AVAudioEngine mastering chain off the main thread
         return await Task.detached(priority: .userInitiated) {
-            SpeechAudioChain.processToWAV(samples: samples, sampleRate: sampleRate, pitchCents: cents)
+            SpeechAudioChain.processToWAV(samples: finalSamples, sampleRate: finalRate,
+                                          pitchCents: cents, profile: profile)
         }.value
     }
 
-    // MARK: - Blended presets (Butler)
+    // MARK: - Blended JARVIS & Butler presets
 
-    /// Butler blend already written in this app session
-    private static var blendReady = false
+    /// Preset voice ids already verified/built on disk in this app session
+    private static var builtPresets: Set<String> = []
+    private static let versionKeyPrefix = "KokoroPresetVersion_"
 
-    /// For a blended preset: download the source voices (about 0.5 MB each, once) and write
-    /// the weighted average of their style vectors as `bm_butler.bin` next to the other voice packs.
+    /// For any blended/stratified preset (`bm_jarvis`, `bm_jarvis_velvet`, `bm_jarvis_lvm`, `bm_butler`):
+    /// ensures the British source voice packs exist (~0.5 MB each, once) and writes `<voice>.bin` atomically.
     private static func ensureBlend(for voice: String) async throws {
-        guard voice == KokoroVoiceOption.butlerId, !blendReady else { return }
-        // Returns the existing model folder without downloading again
+        guard let preset = JarvisVoicePreset.preset(for: voice) else { return }
+        if builtPresets.contains(voice) { return }
+
         let repoDir = try await KokoroAneResourceDownloader.ensureModels()
         let target = repoDir.appendingPathComponent("\(voice).bin")
-        let expectedCount = KokoroAneConstants.voicePackRows * KokoroAneConstants.voicePackCols
-        var blend = [Float](repeating: 0, count: expectedCount)
-        for source in KokoroVoiceOption.butlerBlend {
-            let url = try await KokoroAneResourceDownloader.ensureVoicePack(source.voice, repoDirectory: repoDir)
+        let versionKey = Self.versionKeyPrefix + voice
+        let storedVersion = UserDefaults.standard.integer(forKey: versionKey)
+        if storedVersion == preset.recipeVersion, FileManager.default.fileExists(atPath: target.path) {
+            builtPresets.insert(voice)
+            return
+        }
+
+        let rows = KokoroAneConstants.voicePackRows
+        let cols = KokoroAneConstants.voicePackCols
+        let expectedCount = rows * cols
+        var loadedPacks: [String: [Float]] = [:]
+        for sourceVoice in preset.recipe.sourceVoices {
+            let url = try await KokoroAneResourceDownloader.ensureVoicePack(sourceVoice, repoDirectory: repoDir)
             let pack = try KokoroAneVoicePack.load(from: url)
             guard pack.storage.count == expectedCount else { throw KokoroSpeechError.badVoicePack }
-            for index in blend.indices {
-                blend[index] += pack.storage[index] * source.weight
-            }
+            loadedPacks[sourceVoice] = pack.storage
+        }
+        guard let storage = preset.buildStorage(from: loadedPacks, rows: rows, cols: cols) else {
+            throw KokoroSpeechError.badVoicePack
         }
         // Validates the size before anything is written
-        let pack = try KokoroAneVoicePack(storage: blend)
+        let pack = try KokoroAneVoicePack(storage: storage)
         try pack.binaryData.write(to: target, options: .atomic)
-        blendReady = true
+        UserDefaults.standard.set(preset.recipeVersion, forKey: versionKey)
+        builtPresets.insert(voice)
     }
 
     /// Delete the downloaded model to free storage.
@@ -163,7 +222,10 @@ final class KokoroSpeech: ObservableObject {
             try? FileManager.default.removeItem(at: support.appendingPathComponent("fluidaudio"))
         }
         UserDefaults.standard.set(false, forKey: Self.downloadedKey)
-        Self.blendReady = false
+        for preset in JarvisVoicePreset.all {
+            UserDefaults.standard.removeObject(forKey: Self.versionKeyPrefix + preset.id)
+        }
+        Self.builtPresets.removeAll()
         state = .notDownloaded
     }
 

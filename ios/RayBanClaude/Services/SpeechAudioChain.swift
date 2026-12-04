@@ -14,11 +14,16 @@ enum SpeechAudioChain {
     private static let maxGainDB: Double = 14.0
     private static let ceilingLinear: Float = 0.89125 // −1.0 dBFS
 
-    /// Runs the full AVAudioEngine cleanup chain + −16 LUFS loudness normalization and returns 16-bit mono WAV data.
-    static func processToWAV(samples: [Float], sampleRate: Double, pitchCents: Float = 0) -> Data {
+    /// Runs the full AVAudioEngine cleanup/mastering chain + optional gentle compression + −16 LUFS normalization.
+    static func processToWAV(samples: [Float], sampleRate: Double, pitchCents: Float = 0,
+                             profile: JarvisVoicePreset.AudioProcessingProfile = .standard) -> Data {
         guard !samples.isEmpty, sampleRate > 0 else { return Data() }
-        let eqed = (try? renderThroughEngine(samples: samples, sampleRate: sampleRate, pitchCents: pitchCents)) ?? samples
-        let normalized = normalizeLUFS(eqed, sampleRate: sampleRate, targetLUFS: targetLUFS)
+        let eqed = (try? renderThroughEngine(samples: samples, sampleRate: sampleRate,
+                                             pitchCents: pitchCents, profile: profile)) ?? samples
+        let dynamics = profile.enableGentleCompression
+            ? applyGentleCompression(eqed, sampleRate: sampleRate)
+            : eqed
+        let normalized = normalizeLUFS(dynamics, sampleRate: sampleRate, targetLUFS: profile.targetLUFS)
         return encodeWAV(samples: normalized, sampleRate: Int(sampleRate.rounded()))
     }
 
@@ -63,9 +68,10 @@ enum SpeechAudioChain {
         return []
     }
 
-    // MARK: - Offline AVAudioEngine chain (TimePitch + 80 Hz HPF + gentle de-ess)
+    // MARK: - Offline AVAudioEngine chain (Formant-safe TimePitch + HPF + Editorial EQ + gentle de-ess)
 
-    private static func renderThroughEngine(samples: [Float], sampleRate: Double, pitchCents: Float) throws -> [Float] {
+    private static func renderThroughEngine(samples: [Float], sampleRate: Double, pitchCents: Float,
+                                            profile: JarvisVoicePreset.AudioProcessingProfile) throws -> [Float] {
         guard let format = AVAudioFormat(standardFormatWithSampleRate: sampleRate, channels: 1),
               let input = AVAudioPCMBuffer(pcmFormat: format, frameCapacity: AVAudioFrameCount(samples.count)),
               let inputChannel = input.floatChannelData?[0] else { return samples }
@@ -74,30 +80,57 @@ enum SpeechAudioChain {
 
         let engine = AVAudioEngine()
         let player = AVAudioPlayerNode()
-        let eq = AVAudioUnitEQ(numberOfBands: 3)
+        let bandCount = profile.usesEditorialEQ ? 6 : 3
+        let eq = AVAudioUnitEQ(numberOfBands: bandCount)
 
         // Band 0: High-pass at 80 Hz to remove low-frequency rumble and plosive boom
         let highPass = eq.bands[0]
         highPass.filterType = .highPass
-        highPass.frequency = 80
+        highPass.frequency = profile.highPassHz
         highPass.bandwidth = 0.7
         highPass.bypass = false
 
         // Band 1: Gentle de-ess around 6.5 kHz to tame sibilance on open-ear glasses speakers
         let deEssPrimary = eq.bands[1]
         deEssPrimary.filterType = .parametric
-        deEssPrimary.frequency = 6_500
-        deEssPrimary.bandwidth = 0.9
-        deEssPrimary.gain = -3.5
+        deEssPrimary.frequency = profile.deEssPrimaryHz
+        deEssPrimary.bandwidth = 0.85
+        deEssPrimary.gain = profile.deEssPrimaryGainDB
         deEssPrimary.bypass = false
 
         // Band 2: Secondary sibilance smoothing around 8.5 kHz
         let deEssUpper = eq.bands[2]
         deEssUpper.filterType = .parametric
-        deEssUpper.frequency = 8_500
+        deEssUpper.frequency = profile.deEssUpperHz
         deEssUpper.bandwidth = 1.0
-        deEssUpper.gain = -2.0
+        deEssUpper.gain = profile.deEssUpperGainDB
         deEssUpper.bypass = false
+
+        if profile.usesEditorialEQ {
+            // Band 3: Smooth chest presence (medium-low authority without boominess)
+            let warmth = eq.bands[3]
+            warmth.filterType = .parametric
+            warmth.frequency = profile.warmthHz
+            warmth.bandwidth = profile.warmthBandwidth
+            warmth.gain = profile.warmthGainDB
+            warmth.bypass = false
+
+            // Band 4: Gentle mud cleanup for clear open-ear glasses playback
+            let mudCut = eq.bands[4]
+            mudCut.filterType = .parametric
+            mudCut.frequency = profile.mudCutHz
+            mudCut.bandwidth = profile.mudCutBandwidth
+            mudCut.gain = profile.mudCutGainDB
+            mudCut.bypass = false
+
+            // Band 5: Refined British RP articulation presence
+            let presence = eq.bands[5]
+            presence.filterType = .parametric
+            presence.frequency = profile.presenceHz
+            presence.bandwidth = profile.presenceBandwidth
+            presence.gain = profile.presenceGainDB
+            presence.bypass = false
+        }
 
         engine.attach(player)
         engine.attach(eq)
@@ -105,6 +138,8 @@ enum SpeechAudioChain {
         if pitchCents != 0 {
             let pitch = AVAudioUnitTimePitch()
             pitch.pitch = pitchCents
+            // Higher overlap (16.0) preserves formant structure and crisp British consonants
+            pitch.overlap = min(max(profile.pitchOverlap, 3.0), 32.0)
             engine.attach(pitch)
             engine.connect(player, to: pitch, format: format)
             engine.connect(pitch, to: eq, format: format)
@@ -137,6 +172,35 @@ enum SpeechAudioChain {
             output.append(contentsOf: UnsafeBufferPointer(start: channel, count: Int(chunk.frameLength)))
         }
         return output.isEmpty ? samples : output
+    }
+
+    /// Smooth, transparent vocal glue compression (threshold −18 dB, 1.8:1 ratio, 8 ms attack / 90 ms release)
+    /// inspired by ys-sites/video ffmpeg-skill light voice chain. Keeps phrasing even without radio harshness.
+    private static func applyGentleCompression(_ samples: [Float], sampleRate: Double) -> [Float] {
+        guard !samples.isEmpty, sampleRate > 0 else { return samples }
+        let thresholdDB = -18.0
+        let ratio = 1.8
+        let attackCoeff = exp(-1.0 / max(1.0, sampleRate * 0.008))
+        let releaseCoeff = exp(-1.0 / max(1.0, sampleRate * 0.090))
+        var envelope = 0.0
+        var out = [Float](repeating: 0, count: samples.count)
+        let eps = 1e-9
+
+        for i in samples.indices {
+            let v = Double(samples[i])
+            let mag = abs(v)
+            let coeff = mag > envelope ? attackCoeff : releaseCoeff
+            envelope = coeff * envelope + (1.0 - coeff) * mag
+            let envDB = 20.0 * log10(envelope + eps)
+            if envDB > thresholdDB {
+                let targetDB = thresholdDB + (envDB - thresholdDB) / ratio
+                let gain = pow(10.0, (targetDB - envDB) / 20.0)
+                out[i] = Float(v * gain)
+            } else {
+                out[i] = samples[i]
+            }
+        }
+        return out
     }
 
     // MARK: - Loudness normalization to −16 LUFS (ITU-R BS.1770 K-weighted active-speech gating)

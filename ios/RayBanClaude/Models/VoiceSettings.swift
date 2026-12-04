@@ -58,40 +58,48 @@ struct KokoroVoiceOption: Identifiable, Hashable {
     let name: String
 
     static let all: [KokoroVoiceOption] = [
-        KokoroVoiceOption(id: "af_heart", name: "Heart – US, female"),
-        KokoroVoiceOption(id: "af_bella", name: "Bella – US, female"),
-        KokoroVoiceOption(id: "af_nicole", name: "Nicole – US, female, soft"),
+        KokoroVoiceOption(id: JarvisVoicePreset.cinematicId, name: JarvisVoicePreset.cinematic.displayName),
+        KokoroVoiceOption(id: JarvisVoicePreset.velvetId, name: JarvisVoicePreset.velvetWit.displayName),
+        KokoroVoiceOption(id: JarvisVoicePreset.lvmPrimeId, name: JarvisVoicePreset.lvmPrime.displayName),
+        KokoroVoiceOption(id: butlerId, name: JarvisVoicePreset.legacyButler.displayName),
+        KokoroVoiceOption(id: "bm_daniel", name: "Daniel – UK, male"),
+        KokoroVoiceOption(id: "bm_lewis", name: "Lewis – UK, male"),
+        KokoroVoiceOption(id: "bm_george", name: "George – UK, male"),
+        KokoroVoiceOption(id: "bm_fable", name: "Fable – UK, male"),
+        KokoroVoiceOption(id: "bf_emma", name: "Emma – UK, female"),
         KokoroVoiceOption(id: "am_michael", name: "Michael – US, male"),
         KokoroVoiceOption(id: "am_liam", name: "Liam – US, male"),
         KokoroVoiceOption(id: "am_fenrir", name: "Fenrir – US, male, deep"),
-        KokoroVoiceOption(id: "bf_emma", name: "Emma – UK, female"),
-        KokoroVoiceOption(id: "bm_george", name: "George – UK, male"),
-        KokoroVoiceOption(id: "bm_lewis", name: "Lewis – UK, male"),
-        KokoroVoiceOption(id: "bm_fable", name: "Fable – UK, male"),
-        KokoroVoiceOption(id: "bm_daniel", name: "Daniel – UK, male"),
-        KokoroVoiceOption(id: butlerId, name: "Butler – UK, male (George + Lewis + Daniel, lower)"),
+        KokoroVoiceOption(id: "af_heart", name: "Heart – US, female"),
+        KokoroVoiceOption(id: "af_bella", name: "Bella – US, female"),
+        KokoroVoiceOption(id: "af_nicole", name: "Nicole – US, female, soft"),
     ]
 
-    static let defaultId = "am_michael"
+    static let defaultId = JarvisVoicePreset.cinematicId
     static let speedRange: ClosedRange<Double> = 0.7...1.4
 
-    // MARK: Butler preset
+    // MARK: Blended JARVIS & Butler presets
 
-    /// Blended voice, built on the iPhone from the three source voices. The `bm_` prefix keeps it
-    /// valid for FluidAudio, which then loads `bm_butler.bin` like any downloaded voice pack.
-    static let butlerId = "bm_butler"
-    /// Style-vector weights (sum 1): George carries the warmth, Lewis and Daniel the crisp diction
+    /// Dedicated JARVIS cinematic preset id
+    static let jarvisId = JarvisVoicePreset.cinematicId
+    /// Legacy Butler fallback id (kept for backwards compatibility)
+    static let butlerId = JarvisVoicePreset.legacyButlerId
+    /// Legacy style-vector weights kept for reference
     static let butlerBlend: [(voice: String, weight: Float)] = [
         ("bm_george", 0.4), ("bm_lewis", 0.3), ("bm_daniel", 0.3),
     ]
-    /// Pitch shift after synthesis, in cents (100 = one semitone) – slightly lower, still natural
+    /// Legacy Butler pitch shift in cents
     static let butlerPitchCents: Float = -90
 
-    /// Default voice of the Stylist persona
-    static let stylistDefaultId = butlerId
+    /// Default voice of the Stylist persona (now upgraded to dedicated cinematic JARVIS)
+    static let stylistDefaultId = JarvisVoicePreset.cinematicId
 
     static func pitchCents(for voice: String) -> Float {
-        voice == butlerId ? butlerPitchCents : 0
+        JarvisVoicePreset.preset(for: voice)?.pitch.cents ?? 0
+    }
+
+    static func preset(for voice: String) -> JarvisVoicePreset? {
+        JarvisVoicePreset.preset(for: voice)
     }
 
     static func name(for id: String) -> String {

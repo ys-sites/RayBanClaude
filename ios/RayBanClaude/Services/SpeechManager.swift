@@ -494,8 +494,9 @@ final class SpeechManager: NSObject, ObservableObject {
 
     /// Local speech output with the engine chosen in Settings. Rewrites text for the ear in code first
     /// (numbers/prices as words, max 20 words per sentence), then runs Kokoro and Apple audio through
-    /// the on-device AVAudioEngine cleanup chain (80 Hz HPF, gentle de-ess, −16 LUFS).
-    func speak(_ text: String) {
+    /// the on-device AVAudioEngine mastering chain (80 Hz HPF, gentle de-ess, −16 LUFS).
+    /// - Parameter kokoroVoiceOverride: Optional voice id used for in-Settings preview auditioning.
+    func speak(_ text: String, kokoroVoiceOverride: String? = nil) {
         stopSpeaking()
         let spoken = SpeechTextFormatter.formatForEar(text, languageCode: languageCode)
         guard !spoken.isEmpty else { return }
@@ -503,6 +504,10 @@ final class SpeechManager: NSObject, ObservableObject {
         isSpeaking = true
         startBargeInIfSupported()
         let generation = speechGeneration
+        if let override = kokoroVoiceOverride, KokoroSpeech.supports(languageCode: languageCode), KokoroSpeech.shared.isDownloaded {
+            speakWithKokoro(spoken, generation: generation, voice: override)
+            return
+        }
         if let persona = personaVoice, KokoroSpeech.supports(languageCode: languageCode), KokoroSpeech.shared.isDownloaded {
             speakWithKokoro(spoken, generation: generation, voice: persona)
             return
@@ -541,10 +546,16 @@ final class SpeechManager: NSObject, ObservableObject {
         }
         let parts = KokoroSpeech.splitFirstSentence(text)
         let speed = kokoroSpeed
+        let bridgeGapMs: Int
+        if let restText = parts.rest, let preset = JarvisVoicePreset.preset(for: voice) {
+            bridgeGapMs = JarvisDeliveryPlanner.streamingBridgeGapMs(after: parts.first, before: restText, timing: preset.timing)
+        } else {
+            bridgeGapMs = 0
+        }
         Task {
             let first: Data
             do {
-                first = try await kokoro.synthesize(parts.first, voice: voice, speed: speed)
+                first = try await kokoro.synthesize(parts.first, voice: voice, speed: speed, isFirstChunk: true)
             } catch {
                 print("[Speech] Kokoro failed: \(error)")
                 guard isCurrent(generation) else { return }
@@ -555,7 +566,7 @@ final class SpeechManager: NSObject, ObservableObject {
             guard isCurrent(generation) else { return }
             // Start the rest right away – it is ready (or nearly) when the first sentence ends
             let rest: Task<Data?, Never>? = parts.rest.map { restText in
-                Task { try? await kokoro.synthesize(restText, voice: voice, speed: speed) }
+                Task { try? await kokoro.synthesize(restText, voice: voice, speed: speed, isFirstChunk: false, leadingPauseMs: bridgeGapMs) }
             }
             play(first) { [weak self] in
                 guard let self, self.isCurrent(generation) else { return }

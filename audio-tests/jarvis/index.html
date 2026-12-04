@@ -1,0 +1,326 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>JARVIS — Custom Voice Comparison Lab</title>
+  <style>
+    :root {
+      --bg: #0D0C0A;
+      --surface: #161411;
+      --surface-hi: #1F1C17;
+      --border: #2C2720;
+      --ink: #F3EDE2;
+      --muted: #A69D8E;
+      --brass: #B89352;
+      --brass-soft: rgba(184, 147, 82, 0.14);
+      --ok: #6EA87A;
+    }
+    * { box-sizing: border-box; }
+    body {
+      margin: 0;
+      background: var(--bg);
+      color: var(--ink);
+      font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
+      line-height: 1.5;
+      padding: 32px 20px 64px;
+    }
+    .wrap { max-width: 1020px; margin: 0 auto; }
+    header {
+      border-bottom: 1px solid var(--border);
+      padding-bottom: 20px;
+      margin-bottom: 24px;
+    }
+    .eyebrow {
+      font-size: 11px;
+      letter-spacing: 0.16em;
+      text-transform: uppercase;
+      color: var(--brass);
+      margin-bottom: 6px;
+    }
+    h1 {
+      font-family: "New York", Georgia, "Times New Roman", serif;
+      font-weight: 500;
+      font-size: 32px;
+      margin: 0 0 8px;
+      letter-spacing: -0.01em;
+    }
+    .subtitle { color: var(--muted); font-size: 15px; margin: 0; max-width: 720px; }
+
+    .dialogue-bar {
+      background: var(--surface);
+      border: 1px solid var(--border);
+      border-radius: 12px;
+      padding: 16px 18px;
+      margin-bottom: 22px;
+    }
+    .tabs {
+      display: flex;
+      flex-wrap: wrap;
+      gap: 8px;
+      margin-bottom: 12px;
+    }
+    .tab {
+      background: transparent;
+      border: 1px solid var(--border);
+      color: var(--muted);
+      padding: 7px 13px;
+      border-radius: 8px;
+      font-size: 13px;
+      cursor: pointer;
+      transition: all 0.15s ease;
+    }
+    .tab:hover { border-color: var(--brass); color: var(--ink); }
+    .tab.active {
+      background: var(--brass-soft);
+      border-color: var(--brass);
+      color: var(--brass);
+      font-weight: 600;
+    }
+    .script-quote {
+      font-family: "New York", Georgia, serif;
+      font-style: italic;
+      color: var(--ink);
+      font-size: 15px;
+      margin: 0;
+    }
+
+    .grid {
+      display: grid;
+      grid-template-columns: repeat(auto-fill, minmax(460px, 1fr));
+      gap: 16px;
+    }
+    @media (max-width: 560px) { .grid { grid-template-columns: 1fr; } }
+
+    .card {
+      background: var(--surface);
+      border: 1px solid var(--border);
+      border-radius: 12px;
+      padding: 18px;
+      display: flex;
+      flex-direction: column;
+      gap: 12px;
+      transition: border-color 0.15s ease;
+    }
+    .card.playing { border-color: var(--brass); background: var(--surface-hi); }
+    .card.selected { border-color: var(--ok); }
+
+    .card-top {
+      display: flex;
+      justify-content: space-between;
+      align-items: flex-start;
+      gap: 10px;
+    }
+    .card-title {
+      font-family: "New York", Georgia, serif;
+      font-size: 18px;
+      font-weight: 500;
+      margin: 0;
+    }
+    .badge {
+      font-size: 11px;
+      letter-spacing: 0.06em;
+      text-transform: uppercase;
+      padding: 3px 8px;
+      border-radius: 6px;
+      border: 1px solid var(--border);
+      color: var(--muted);
+      white-space: nowrap;
+    }
+    .badge.rec {
+      border-color: var(--brass);
+      color: var(--brass);
+      background: var(--brass-soft);
+    }
+    .recipe {
+      font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+      font-size: 12px;
+      color: var(--brass);
+    }
+    .notes {
+      font-size: 13.5px;
+      color: var(--muted);
+      margin: 0;
+    }
+    .metrics {
+      display: flex;
+      flex-wrap: wrap;
+      gap: 14px;
+      font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+      font-size: 12px;
+      color: var(--muted);
+      border-top: 1px solid var(--border);
+      padding-top: 10px;
+    }
+    .metrics b { color: var(--ink); font-weight: 600; }
+
+    audio {
+      width: 100%;
+      height: 38px;
+      border-radius: 8px;
+      filter: sepia(18%) saturate(90%) invert(88%) hue-rotate(175deg);
+    }
+    .card-actions {
+      display: flex;
+      justify-content: space-between;
+      align-items: center;
+      gap: 10px;
+    }
+    .pick-btn {
+      background: transparent;
+      border: 1px solid var(--border);
+      color: var(--ink);
+      padding: 6px 12px;
+      border-radius: 8px;
+      font-size: 12.5px;
+      cursor: pointer;
+    }
+    .pick-btn:hover { border-color: var(--brass); color: var(--brass); }
+    .pick-btn.picked {
+      background: rgba(110, 168, 122, 0.16);
+      border-color: var(--ok);
+      color: var(--ok);
+      font-weight: 600;
+    }
+    .status-banner {
+      margin-top: 22px;
+      padding: 14px 18px;
+      border-radius: 10px;
+      border: 1px solid var(--border);
+      background: var(--surface);
+      font-size: 14px;
+      color: var(--muted);
+    }
+    .status-banner strong { color: var(--brass); }
+  </style>
+</head>
+<body>
+  <div class="wrap">
+    <header>
+      <div class="eyebrow">RayBanClaude · Kokoro-82M Custom Voice Lab</div>
+      <h1>JARVIS Voice Comparison</h1>
+      <p class="subtitle">
+        Compare the current app baseline against verified Apache-2.0 Jarvis LVM and original British style-vector blends with dynamic butler cadence and warm-editorial mastering (−16 LUFS, zero cloned actor audio).
+      </p>
+    </header>
+
+    <section class="dialogue-bar">
+      <div class="tabs" id="modeTabs"></div>
+      <p class="script-quote" id="scriptQuote"></p>
+    </section>
+
+    <main class="grid" id="cards"></main>
+
+    <div class="status-banner" id="selectionBanner">
+      Select any candidate above to compare line-by-line, then click <strong>Choose this voice</strong> to note your preferred iOS preset.
+    </div>
+  </div>
+
+  <script src="candidates-data.js"></script>
+  <script>
+    let DATA = window.JARVIS_CANDIDATES || null;
+    let activeClip = "showcase"; // "showcase" or dialogue line id
+    let pickedId = localStorage.getItem("jarvis_preferred_voice") || "06-cinematic-jarvis-master";
+
+    async function init() {
+      if (!DATA) {
+        const res = await fetch("candidates.json");
+        DATA = await res.json();
+      }
+      renderTabs();
+      renderCards();
+      renderBanner();
+    }
+
+    function renderTabs() {
+      const el = document.getElementById("modeTabs");
+      const items = [
+        { id: "showcase", label: "All 3 Lines (Full Showcase)" },
+        ...DATA.dialogue.map(d => ({ id: d.id, label: d.label }))
+      ];
+      el.innerHTML = "";
+      for (const item of items) {
+        const btn = document.createElement("button");
+        btn.className = "tab" + (activeClip === item.id ? " active" : "");
+        btn.textContent = item.label;
+        btn.onclick = () => {
+          activeClip = item.id;
+          renderTabs();
+          renderCards();
+        };
+        el.appendChild(btn);
+      }
+      const q = document.getElementById("scriptQuote");
+      if (activeClip === "showcase") {
+        q.textContent = DATA.dialogue.map(d => `“${d.text}”`).join("   •   ");
+      } else {
+        const found = DATA.dialogue.find(d => d.id === activeClip);
+        q.textContent = found ? `“${found.text}”` : "";
+      }
+    }
+
+    function renderCards() {
+      const grid = document.getElementById("cards");
+      grid.innerHTML = "";
+      for (const c of DATA.candidates) {
+        const src = activeClip === "showcase"
+          ? c.showcase_file
+          : (c.lines.find(l => l.id === activeClip)?.file || c.showcase_file);
+
+        const card = document.createElement("article");
+        card.className = "card" + (pickedId === c.id ? " selected" : "");
+        card.dataset.id = c.id;
+        card.innerHTML = `
+          <div class="card-top">
+            <h2 class="card-title">${c.title}</h2>
+            <span class="badge ${c.recommended ? "rec" : ""}">${c.tag}</span>
+          </div>
+          <div class="recipe">${c.recipe}</div>
+          <p class="notes">${c.notes}</p>
+          <audio controls preload="metadata" src="${src}"></audio>
+          <div class="metrics">
+            <span>Median F0: <b>${c.metrics.median_f0_hz} Hz</b></span>
+            <span>Centroid: <b>${c.metrics.spectral_centroid_hz} Hz</b></span>
+            <span>Duration: <b>${c.metrics.total_duration_s}s</b></span>
+            <span>CPU RTF: <b>${c.metrics.rtf_cpu}×</b></span>
+            <span>Loudness: <b>${c.metrics.target_lufs} LUFS</b></span>
+          </div>
+          <div class="card-actions">
+            <a href="${src}" download style="color:var(--muted);font-size:12px;text-decoration:none;">Download WAV</a>
+            <button class="pick-btn ${pickedId === c.id ? "picked" : ""}">
+              ${pickedId === c.id ? "✓ Preferred Voice" : "Choose this voice"}
+            </button>
+          </div>
+        `;
+
+        const audio = card.querySelector("audio");
+        audio.addEventListener("play", () => {
+          document.querySelectorAll("audio").forEach(a => { if (a !== audio) a.pause(); });
+          document.querySelectorAll(".card").forEach(el => el.classList.remove("playing"));
+          card.classList.add("playing");
+        });
+        audio.addEventListener("pause", () => card.classList.remove("playing"));
+        audio.addEventListener("ended", () => card.classList.remove("playing"));
+
+        card.querySelector(".pick-btn").onclick = () => {
+          pickedId = c.id;
+          localStorage.setItem("jarvis_preferred_voice", c.id);
+          renderCards();
+          renderBanner();
+        };
+
+        grid.appendChild(card);
+      }
+    }
+
+    function renderBanner() {
+      const picked = DATA.candidates.find(c => c.id === pickedId);
+      const banner = document.getElementById("selectionBanner");
+      if (!picked) return;
+      banner.innerHTML = `Selected preference: <strong>${picked.title}</strong> (${picked.metrics.median_f0_hz} Hz median F0, ${picked.metrics.rtf_cpu}× CPU RTF). All top presets — including <strong>JARVIS (Cinematic)</strong>, <strong>JARVIS — Velvet Wit</strong>, <strong>Jarvis LVM Prime</strong>, and the original <strong>Butler (Legacy)</strong> fallback — are selectable directly in the iPhone app under <strong>Settings → Voice → Kokoro voice</strong>.`;
+    }
+
+    init();
+  </script>
+</body>
+</html>

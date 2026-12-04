@@ -500,9 +500,24 @@ struct SettingsView: View {
         Picker("Kokoro voice", selection: $viewModel.config.kokoroVoice) {
             ForEach(KokoroVoiceOption.all) { Text($0.name).tag($0.id) }
         }
+        if let preset = JarvisVoicePreset.preset(for: viewModel.config.kokoroVoice) {
+            Text(preset.subtitle)
+                .font(.caption)
+                .foregroundStyle(Color.hudMuted)
+        }
         VStack(alignment: .leading) {
             LabeledContent("Speed", value: String(format: "%.2fx", viewModel.config.kokoroSpeed))
             Slider(value: $viewModel.config.kokoroSpeed, in: KokoroVoiceOption.speedRange, step: 0.05)
+        }
+        if kokoro.isReady {
+            Button {
+                viewModel.speechManager.speak(
+                    "Welcome back, sir. Everything appears to be functioning within acceptable parameters.",
+                    kokoroVoiceOverride: viewModel.config.kokoroVoice
+                )
+            } label: {
+                Label("Preview selected voice", systemImage: "waveform")
+            }
         }
         if kokoro.isDownloaded {
             Button("Delete downloaded voice", role: .destructive) {

@@ -22,3 +22,11 @@ Ideas and rules incorporated into Upgrade 4 (`price-data`) were informed by the 
 
 - **Meta Wearables Device Access Toolkit (`facebook/meta-wearables-dat-ios`)** — Subject to the Meta Wearables Developer Terms.
 - **FluidAudio (`FluidInference/FluidAudio`)** — On-device Kokoro-82M CoreML text-to-speech.
+
+
+## Custom JARVIS Voice & Audio Mastering (v2.12.0)
+
+- **Kokoro-82M** (`https://huggingface.co/hexgrad/Kokoro-82M`, Apache License 2.0) — base open-weight TTS model and British English voice embeddings (`bm_lewis`, `bm_daniel`, `bm_george`, `bm_fable`).
+- **Jarvis LVM** (`https://huggingface.co/broduer/Jarvis`, Copyright 2026 StealthAI, Apache License 2.0) — reference `jarvis-prime` linear blend recipe (`55% bm_lewis + 30% bm_daniel + 15% bm_george`) and prosody-aware clause pacing concept (`delivery.py`, `audio.py`), adapted here with vocative-preserving rules and original length-stratified vectors.
+- **ys-sites/video audio engineering skills** (`https://github.com/ys-sites/video`, `ffmpeg-skill` `audio.py` & `loudness.py`) — 80 Hz HPF, gentle de-essing, light vocal compression, and −16 LUFS / −1 dBTP mastering targets.
+- **No actor voice cloning:** All JARVIS presets are original synthetic blends of permissively licensed Kokoro-82M British voice vectors. No Marvel, Disney, or Paul Bettany audio was used.
