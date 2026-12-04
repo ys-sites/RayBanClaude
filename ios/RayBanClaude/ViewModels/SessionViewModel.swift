@@ -1075,7 +1075,7 @@ final class SessionViewModel: ObservableObject {
     /// Prepares an existing UIImage at eye level (if from glasses), blurs faces, records into `chatCaptureStore`,
     /// and updates the Settings "Last scan crop" preview.
     private func prepareAndRecordImage(_ rawUI: UIImage, mode: GazeTargetMode, modeLabel: String,
-                                       fromGlasses: Bool) -> (data: Data, image: UIImage, captureId: UUID)? {
+                                       fromGlasses: Bool) -> (data: Data, image: UIImage, captureId: UUID, source: FrameSourceType)? {
         // Privacy: fail safely – a photo that cannot be privacy-checked is never sent or stored
         guard let rawUI = PrivacyImageProcessor.sanitizeForStorageOrNil(ImageTools.normalizedUp(rawUI)) else { return nil }
         let result: GazeCropResult
@@ -1119,7 +1119,7 @@ final class SessionViewModel: ObservableObject {
             sentJPEG: jpeg
         )
         guard let record else { return nil }
-        return (jpeg, safeCrop, record.id)
+        return (jpeg, safeCrop, record.id, fromGlasses ? .rayBan : .iPhone)
     }
 
     /// Speaks one short calibration guidance line without appending scan clutter.
