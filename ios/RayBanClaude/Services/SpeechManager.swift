@@ -70,13 +70,21 @@ final class AudioDataPlayer: NSObject, AVAudioPlayerDelegate {
         stop()
         do {
             try AudioSessionManager.shared.beginPlayback()
+            guard !data.isEmpty else { throw NSError(domain: "JarvisPlayback", code: 1) }
             let player = try AVAudioPlayer(data: data)
+            guard player.duration.isFinite, player.duration > 0, player.format.sampleRate > 0,
+                  player.format.channelCount > 0 else { throw NSError(domain: "JarvisPlayback", code: 2) }
             player.delegate = self
             self.player = player
             self.completion = completion
-            if !player.play() { finish() }
+            guard player.prepareToPlay(), player.play() else {
+                AudioSessionManager.shared.recordError("Playback start", error: NSError(domain: "JarvisPlayback", code: 3))
+                finish()
+                return
+            }
+            CameraDiagnostics.shared.log("Playback started duration=\(player.duration) " + AudioSessionManager.shared.diagnosticReport)
         } catch {
-            print("[Audio] Playback failed: \(error)")
+            AudioSessionManager.shared.recordError("Playback", error: error)
             completion()
         }
     }
@@ -96,11 +104,19 @@ final class AudioDataPlayer: NSObject, AVAudioPlayerDelegate {
     }
 
     nonisolated func audioPlayerDidFinishPlaying(_ player: AVAudioPlayer, successfully flag: Bool) {
-        Task { @MainActor in self.finish() }
+        Task { @MainActor in
+            guard self.player === player else { return }
+            if !flag { AudioSessionManager.shared.recordError("Playback completion", error: NSError(domain: "JarvisPlayback", code: 4)) }
+            self.finish()
+        }
     }
 
     nonisolated func audioPlayerDecodeErrorDidOccur(_ player: AVAudioPlayer, error: Error?) {
-        Task { @MainActor in self.finish() }
+        Task { @MainActor in
+            guard self.player === player else { return }
+            AudioSessionManager.shared.recordError("Audio decode", error: error ?? NSError(domain: "JarvisPlayback", code: 5))
+            self.finish()
+        }
     }
 }
 
@@ -139,6 +155,7 @@ final class SpeechManager: NSObject, ObservableObject {
     var wakeWordEnabled = false
     /// Allow cutting Jarvis off mid-sentence so he pauses immediately and listens like a human butler
     var bargeInEnabled = true
+    var allowsMicrophoneDuringSpeech = true
     /// Timestamp of ambient speech heard in standby without a wake word (prevents interrupting human chats)
     private var lastAmbientSpeechAt: Date = .distantPast
     /// Normalized words Jarvis is currently saying (echo guard so Jarvis never interrupts himself)
@@ -536,6 +553,39 @@ final class SpeechManager: NSObject, ObservableObject {
         }
     }
 
+    /// Local diagnostics bypass Claude and speech recognition.
+    func testAppleVoice() {
+        stopListening()
+        stopSpeaking()
+        allowsMicrophoneDuringSpeech = false
+        isSpeaking = true
+        speakWithApple("Sir, this is the Apple voice audio test.", generation: speechGeneration)
+    }
+
+    func testJarvisVoice() async {
+        stopListening()
+        stopSpeaking()
+        allowsMicrophoneDuringSpeech = false
+        guard KokoroSpeech.shared.isDownloaded else {
+            onVoiceNote?("Download the Kokoro model before testing JARVIS voice")
+            return
+        }
+        await KokoroSpeech.shared.load(voice: personaVoice ?? kokoroVoice)
+        guard KokoroSpeech.shared.isReady else { onVoiceNote?("Kokoro failed to load"); return }
+        isSpeaking = true
+        speakWithKokoro("Sir, this is the JARVIS voice audio test.", generation: speechGeneration, voice: personaVoice ?? kokoroVoice)
+    }
+
+    func testTone() {
+        stopListening()
+        stopSpeaking()
+        allowsMicrophoneDuringSpeech = false
+        isSpeaking = true
+        let rate = 24000.0
+        let samples = (0..<12000).map { Float(sin(2 * Double.pi * 440 * Double($0) / rate) * 0.15) }
+        play(SpeechAudioChain.processToWAV(samples: samples, sampleRate: rate))
+    }
+
     /// Kokoro: the first sentence plays as soon as it is ready, the rest is synthesized meanwhile.
     private func speakWithKokoro(_ text: String, generation: Int, voice: String) {
         let kokoro = KokoroSpeech.shared
@@ -618,7 +668,7 @@ final class SpeechManager: NSObject, ObservableObject {
 
     /// Starts on-device barge-in listening while Jarvis speaks (only when audio stays in duplex `.voiceChat` with AEC).
     private func startBargeInIfSupported() {
-        guard bargeInEnabled else { return }
+        guard bargeInEnabled, allowsMicrophoneDuringSpeech else { return }
         let audio = AudioSessionManager.shared
         // Experimental A2DP-while-speaking tears down the mic during playback; skip barge-in only in that mode
         if audio.quality == .highQualityWhileSpeaking && !audio.whileSpeakingDisabled && !audio.glassesSessionOpen {

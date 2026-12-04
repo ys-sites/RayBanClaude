@@ -38,6 +38,7 @@ struct ClaudeConfig: Codable, Equatable {
     var autoListen: Bool = true
     /// Wake word "Hey Claude" / "Claudi" – the app waits hands-free for you
     var wakeWordEnabled: Bool = true
+    var speakTypedReplies: Bool = true
     /// No PC: model for the direct Claude API
     var directModel: String = DirectClaudeClient.defaultModel
     /// PC unreachable → automatically ask directly (only with an API key)
@@ -84,7 +85,7 @@ struct ClaudeConfig: Codable, Equatable {
 
     private enum CodingKeys: String, CodingKey {
         case gatewayHost, remoteHost, gatewayPort, connectionMode, videoFrameInterval, videoJPEGQuality
-        case speechPauseThreshold, elevenLabsVoiceId, speechLanguage, autoListen, wakeWordEnabled
+        case speechPauseThreshold, elevenLabsVoiceId, speechLanguage, autoListen, wakeWordEnabled, speakTypedReplies
         case directModel, directFallback, webSearchEnabled, memoryEnabled, listenWhenLocked, keepScreenOn
         case glassesGestures, voiceQuality, voiceEngine, kokoroVoice, kokoroSpeed
     }
@@ -183,6 +184,7 @@ extension ClaudeConfig {
         speechLanguage = try c.decodeIfPresent(String.self, forKey: .speechLanguage) ?? defaults.speechLanguage
         autoListen = try c.decodeIfPresent(Bool.self, forKey: .autoListen) ?? defaults.autoListen
         wakeWordEnabled = try c.decodeIfPresent(Bool.self, forKey: .wakeWordEnabled) ?? defaults.wakeWordEnabled
+        speakTypedReplies = try c.decodeIfPresent(Bool.self, forKey: .speakTypedReplies) ?? defaults.speakTypedReplies
         directModel = try c.decodeIfPresent(String.self, forKey: .directModel) ?? defaults.directModel
         directFallback = try c.decodeIfPresent(Bool.self, forKey: .directFallback) ?? defaults.directFallback
         webSearchEnabled = try c.decodeIfPresent(Bool.self, forKey: .webSearchEnabled) ?? defaults.webSearchEnabled

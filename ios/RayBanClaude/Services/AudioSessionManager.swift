@@ -20,11 +20,25 @@ final class AudioSessionManager {
     static let shared = AudioSessionManager()
 
     /// Standard: call audio (HFP) so the glasses microphone can be used
-    private let voiceChatOptions: AVAudioSession.CategoryOptions = [.defaultToSpeaker, .allowBluetoothHFP, .allowBluetoothA2DP]
+    private let voiceChatOptions: AVAudioSession.CategoryOptions = [.allowBluetoothHFP]
     /// High quality: no HFP – Bluetooth output via A2DP, microphone from the iPhone
     private let highQualityOptions: AVAudioSession.CategoryOptions = [.defaultToSpeaker, .allowBluetoothA2DP]
 
     /// Selected in Settings. Read on the main thread.
+    private(set) var lastError = "None"
+    var microphoneLabel: String { routeLabel(AVAudioSession.sharedInstance().currentRoute.inputs) }
+    var speakerLabel: String { routeLabel(AVAudioSession.sharedInstance().currentRoute.outputs) }
+    var diagnosticReport: String { "microphone=\(microphoneLabel); speaker=\(speakerLabel); audioError=\(lastError)" }
+
+    private func routeLabel(_ ports: [AVAudioSessionPortDescription]) -> String {
+        ports.map { "\($0.portType.rawValue) (\($0.portName))" }.joined(separator: ", ")
+    }
+
+    func recordError(_ stage: String, error: Error) {
+        lastError = "\(stage) failed (\((error as NSError).domain) \((error as NSError).code))"
+        CameraDiagnostics.shared.log(lastError)
+    }
+
     var quality: VoiceQuality = .standard
     /// Right after a switch the Bluetooth route needs a moment before the microphone can start again
     var needsSettleDelay: Bool { Date().timeIntervalSince(lastReconfiguration) < 1.0 }
@@ -99,13 +113,18 @@ final class AudioSessionManager {
         let session = AVAudioSession.sharedInstance()
         let alreadyConfigured = session.category == .playAndRecord
             && session.mode == mode
-            && session.categoryOptions.isSuperset(of: options)
+            && session.categoryOptions == options
             // The high-quality setup must not keep HFP from before
             && (options.contains(.allowBluetoothHFP) || !session.categoryOptions.contains(.allowBluetoothHFP))
         if !alreadyConfigured {
+            guard !glassesSessionOpen else {
+                throw NSError(domain: "JarvisAudio", code: 1, userInfo: [NSLocalizedDescriptionKey: "Close the glasses session before changing audio quality"])
+            }
             try session.setCategory(.playAndRecord, mode: mode, options: options)
         }
-        try session.setActive(true)
+        do { try session.setActive(true) }
+        catch { recordError("Audio activation", error: error); throw error }
+        CameraDiagnostics.shared.log(diagnosticReport)
     }
 
     /// iPhone-mic quality: the built-in microphone listens, the glasses only play.
@@ -142,9 +161,9 @@ final class AudioSessionManager {
     private func setPreferred(_ input: AVAudioSessionPortDescription, in session: AVAudioSession) {
         do {
             try session.setPreferredInput(input)
-            print("[Audio] Microphone and speaker: \(input.portName)")
+            CameraDiagnostics.shared.log("Preferred microphone requested; " + diagnosticReport)
         } catch {
-            print("[Audio] Switching to \(input.portName) failed: \(error)")
+            recordError("Preferred microphone", error: error)
         }
     }
 
@@ -154,7 +173,7 @@ final class AudioSessionManager {
 
     /// Ray-Ban Meta / Oakley Meta is recognized by the Bluetooth device name
     static func isMetaGlasses(_ port: AVAudioSessionPortDescription) -> Bool {
-        guard isBluetooth(port) else { return false }
+        guard isBluetooth(port) || port.portType == .bluetoothA2DP else { return false }
         let name = port.portName.lowercased()
         return ["ray-ban", "rayban", "ray ban", "meta", "oakley"].contains { name.contains($0) }
     }
@@ -165,22 +184,17 @@ final class AudioSessionManager {
 
     /// For display: what are the microphone and voice currently routed through?
     var currentRouteLabel: String {
-        let route = AVAudioSession.sharedInstance().currentRoute
-        guard let input = route.inputs.first else { return "–" }
-        if Self.isMetaGlasses(input) { return "Glasses (\(input.portName))" }
-        if Self.isBluetooth(input) { return input.portName }
-        // iPhone mic – the voice may still play on the glasses in high quality
-        if let output = route.outputs.first, output.portType == .bluetoothA2DP {
-            return "Mic: iPhone · Voice: \(output.portName)"
-        }
-        return "iPhone"
+        "Mic: \(microphoneLabel) ? Speaker: \(speakerLabel)"
     }
 
     func deactivate() {
-        try? AVAudioSession.sharedInstance().setActive(false, options: .notifyOthersOnDeactivation)
+        guard !glassesSessionOpen else { return }
+        do { try AVAudioSession.sharedInstance().setActive(false, options: .notifyOthersOnDeactivation) }
+        catch { recordError("Audio deactivation", error: error) }
     }
 
     private func setupNotifications() {
+        NotificationCenter.default.addObserver(self, selector: #selector(handleMediaReset), name: AVAudioSession.mediaServicesWereResetNotification, object: nil)
         NotificationCenter.default.addObserver(
             self, selector: #selector(handleInterruption),
             name: AVAudioSession.interruptionNotification, object: nil
@@ -191,11 +205,19 @@ final class AudioSessionManager {
         )
     }
 
+    @objc private func handleMediaReset(notification: Notification) {
+        NotificationCenter.default.post(name: .audioInterruptionBegan, object: nil)
+        do {
+            try configureForVoiceChat()
+            NotificationCenter.default.post(name: .audioInterruptionEnded, object: nil)
+        } catch { recordError("Media services recovery", error: error) }
+    }
+
     @objc private func handleRouteChange(notification: Notification) {
         guard let raw = notification.userInfo?[AVAudioSessionRouteChangeReasonKey] as? UInt,
               let reason = AVAudioSession.RouteChangeReason(rawValue: raw) else { return }
         // Glasses (back) or route changed externally → take the glasses back
-        if reason == .newDeviceAvailable || reason == .override || reason == .routeConfigurationChange {
+        if reason == .newDeviceAvailable || reason == .oldDeviceUnavailable || reason == .override || reason == .routeConfigurationChange {
             routeToBluetoothMicIfAvailable()
         }
     }
@@ -209,7 +231,7 @@ final class AudioSessionManager {
         case .ended:
             let optionsRaw = notification.userInfo?[AVAudioSessionInterruptionOptionKey] as? UInt ?? 0
             if AVAudioSession.InterruptionOptions(rawValue: optionsRaw).contains(.shouldResume) {
-                try? configureForVoiceChat()
+                do { try configureForVoiceChat() } catch { recordError("Interruption recovery", error: error); return }
                 NotificationCenter.default.post(name: .audioInterruptionEnded, object: nil)
             }
         @unknown default:

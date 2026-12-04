@@ -1,4 +1,5 @@
 import SwiftUI
+import AVKit
 
 struct CameraDiagnosticsView: View {
     @ObservedObject var viewModel: SessionViewModel
@@ -9,11 +10,37 @@ struct CameraDiagnosticsView: View {
     @AppStorage("JarvisIMURollMapping") private var mapping = "Unverified"
     @AppStorage("JarvisCameraOrientation") private var orientation = "SDK metadata"
 
+    @AppStorage("JarvisCameraSource") private var cameraSource = "Automatic"
+
     var body: some View {
         Form {
+            Section("Hardware diagnostics") {
+                Picker("Conversation camera", selection: $cameraSource) {
+                    ForEach(["Automatic", "Glasses", "iPhone"], id: \.self) { Text($0) }
+                }
+                .onChange(of: cameraSource) { _, _ in viewModel.refreshCameraSource() }
+                TimelineView(.periodic(from: .now, by: 1)) { _ in
+                    Text(viewModel.rayBanManager.diagnosticReport).font(.caption).textSelection(.enabled)
+                    Text("Kokoro " + KokoroSpeech.shared.state.label).font(.caption)
+                    Text("Last successful glasses capture " + (viewModel.rayBanManager.lastSuccessfulCapture?.formatted() ?? "None"))
+                }
+                SystemAudioRoutePicker().frame(height: 40)
+                Button("Test glasses audio") { viewModel.speechManager.testTone() }
+                Button("Test Apple voice") { viewModel.speechManager.testAppleVoice() }
+                Button("Test JARVIS voice") { Task { await viewModel.speechManager.testJarvisVoice() } }
+                Button("Reconnect glasses") {
+                    viewModel.rayBanManager.stop()
+                    do { try viewModel.rayBanManager.start() }
+                    catch { result = error.localizedDescription }
+                }
+                Button("Copy diagnostic report") {
+                    UIPasteboard.general.string = viewModel.rayBanManager.diagnosticReport + "\nKokoro=" + KokoroSpeech.shared.state.label
+                }
+            }
             Section("Test glasses camera") {
                 Button(testing ? "Testing…" : "Test glasses camera") {
                     testing = true
+                    image = nil
                     Task {
                         let began = Date()
                         let capture = await viewModel.rayBanManager.capturePhotoResult()
@@ -24,7 +51,7 @@ struct CameraDiagnosticsView: View {
                             if let raw = UIImage(data: data),
                                let safe = PrivacyImageProcessor.sanitizeForStorageOrNil(ImageTools.normalizedUp(raw)) {
                                 image = safe
-                                result = String(format: "%.2f seconds · %d × %d · orientation %d", Date().timeIntervalSince(began), raw.cgImage?.width ?? 0, raw.cgImage?.height ?? 0, raw.imageOrientation.rawValue)
+                                result = viewModel.rayBanManager.lastCaptureKind + " ? " + String(format: "%.2f seconds · %d × %d · orientation %d", Date().timeIntervalSince(began), raw.cgImage?.width ?? 0, raw.cgImage?.height ?? 0, raw.imageOrientation.rawValue)
                             } else {
                                 result = "Privacy check failed – test image not shown"
                             }
@@ -60,4 +87,10 @@ struct CameraDiagnosticsView: View {
         .navigationTitle("Camera Diagnostics")
         .hudList()
     }
+}
+
+/// iOS owns Bluetooth output selection. Show the system route picker directly.
+private struct SystemAudioRoutePicker: UIViewRepresentable {
+    func makeUIView(context: Context) -> AVRoutePickerView { AVRoutePickerView() }
+    func updateUIView(_ uiView: AVRoutePickerView, context: Context) {}
 }

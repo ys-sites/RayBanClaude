@@ -474,6 +474,7 @@ final class SessionViewModel: ObservableObject {
         }
         speechManager.onSpeechFinished = { [weak self] in
             guard let self, self.state == .speaking else { return }
+            if self.typedConversation { self.goIdle(); return }
             let afterFind = self.announcedScanHit
             self.announcedScanHit = false
             // Style profile setup, fake-check, or condition inspection: wait for the next spoken cue without wake word
@@ -555,6 +556,7 @@ final class SessionViewModel: ObservableObject {
 
     /// Back to the resting state – with wake word, waits briefly then auto-disables glasses audio after 30 s idle.
     func goIdle() {
+        guard !speechManager.isSpeaking else { return }
         if typedConversation {
             speechManager.stopListening()
             state = restingState
@@ -732,7 +734,10 @@ final class SessionViewModel: ObservableObject {
     // MARK: - Frame source
 
     func refreshCameraSource() {
-        let selected = FrameSourceType.preferred(glassesConnected: rayBanManager.glassesConnected)
+        let preference = UserDefaults.standard.string(forKey: "JarvisCameraSource") ?? "Automatic"
+        let selected: FrameSourceType = preference == "iPhone" ? .iPhone
+            : preference == "Glasses" ? .rayBan
+            : FrameSourceType.preferred(glassesConnected: rayBanManager.glassesConnected || rayBanManager.isRegistered || rayBanManager.isRunning)
         if selected != activeFrameSource,
            isCapturing || thriftScanner.isScanning || stylistScanner.isScanning {
             // Glasses connected/disconnected mid-capture or mid-scan: switch back
@@ -1331,9 +1336,9 @@ final class SessionViewModel: ObservableObject {
         switch name {
         case "take_photo":
             guard let photo = await takePhoto() else {
-                return DirectClaudeClient.ToolOutput(text: "No camera image available (glasses not ready or iPhone camera off)", isError: true)
+                return DirectClaudeClient.ToolOutput(text: "Camera capture failed. Requested source=\(activeFrameSource). \(rayBanManager.diagnosticReport) Report only these measured states. Unknown conditions remain unknown. Offer iPhone capture explicitly if glasses capture failed.", isError: true)
             }
-            return DirectClaudeClient.ToolOutput(text: "Current photo", imageJPEG: photo)
+            return DirectClaudeClient.ToolOutput(text: "Current image. Source=\(activeFrameSource). Capture kind=\(activeFrameSource == .rayBan ? rayBanManager.lastCaptureKind : "iPhone photo")", imageJPEG: photo)
         case "phone_action":
             guard let kind = (input["action"] as? String).flatMap(PhoneAction.Kind.init(rawValue:)) else {
                 return DirectClaudeClient.ToolOutput(text: "Unknown action", isError: true)
@@ -1405,7 +1410,7 @@ final class SessionViewModel: ObservableObject {
     }
 
     private func speak(_ text: String, audioPath: String?, audioData: Data? = nil) {
-        if typedConversation {
+        if typedConversation && !config.speakTypedReplies {
             state = restingState
             return
         }
@@ -1413,6 +1418,9 @@ final class SessionViewModel: ObservableObject {
             lastSpokenText = text
         }
         speechManager.stopListening()
+        audioSleepTask?.cancel()
+        audioSleepTask = nil
+        speechManager.allowsMicrophoneDuringSpeech = !typedConversation
         state = .speaking
         if let audioData {
             speechManager.playAudioData(audioData)

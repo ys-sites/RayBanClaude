@@ -446,6 +446,7 @@ struct SettingsView: View {
 
     private var voiceSection: some View {
         Section {
+            Toggle("Speak typed replies", isOn: $viewModel.config.speakTypedReplies)
             Picker("Language", selection: $viewModel.config.speechLanguage) {
                 ForEach(ClaudeConfig.supportedLanguages, id: \.code) { Text($0.name).tag($0.code) }
             }

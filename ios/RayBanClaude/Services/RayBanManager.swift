@@ -117,7 +117,16 @@ final class RayBanManager: NSObject, ObservableObject, FrameSource {
     private var inputsDrain: Task<Void, Never>?
     private var inputsAttachTask: Task<Void, Never>?
     private nonisolated let gate = FrameGate()
-    private var photoWaiter: CheckedContinuation<Data?, Never>?
+    private let photoRequest = PhotoRequest()
+    private var photoToken: UUID?
+    private var latestFrameAt = Date.distantPast
+    private(set) var lastSuccessfulCapture: Date?
+    private(set) var lastCaptureKind = "None"
+    private(set) var cameraPermissionLabel = "Unknown"
+
+    var diagnosticReport: String {
+        "SDK=\(WearablesSupport.isConfigured ? "configured" : "unavailable"); registration=\(isRegistered ? "registered" : "unregistered"); detected=\(hasActiveDevice); link=\(glassesConnected ? "connected" : "disconnected"); permission=\(cameraPermissionLabel); session=\(deviceSession.map { String(describing: $0.state) } ?? "none"); stream=\(camera.map { String(describing: $0.stream.state) } ?? "none"); lastFailure=\(lastCaptureFailure.map { String(describing: $0) } ?? "none"); \(AudioSessionManager.shared.diagnosticReport)"
+    }
     /// Glasses are selected as the image source and ready (camera only starts on demand)
     private var isArmed = false
     /// Released before the app is suspended – don't reopen a session on its own
@@ -432,6 +441,7 @@ final class RayBanManager: NSObject, ObservableObject, FrameSource {
                     if Self.isNearlyBlack(data) { failure = .blackFrame }
                     else if let image = UIImage(data: data) {
                         CameraDiagnostics.shared.log("source=Glasses pixels=\(image.cgImage?.width ?? 0)x\(image.cgImage?.height ?? 0) orientation=\(image.imageOrientation.rawValue) captureSeconds=\(Date().timeIntervalSince(began))")
+                        lastSuccessfulCapture = Date()
                         return .success(data)
                     } else { failure = .unknown("Invalid photo data.") }
                 } else { failure = .streamTimeout }
@@ -528,25 +538,30 @@ final class RayBanManager: NSObject, ObservableObject, FrameSource {
 
     private func takePhoto() async -> Data? {
         guard let stream = camera?.stream, stream.state == .streaming else { return nil }
-        photoWaiter?.resume(returning: nil)
+        let requestedAt = Date()
         let photo: Data? = await withCheckedContinuation { continuation in
-            photoWaiter = continuation
-            if !stream.capturePhoto(format: .jpeg) {
-                resolvePhoto(nil)
-                return
-            }
-            Task { [weak self, photoTimeout] in
-                try? await Task.sleep(nanoseconds: photoTimeout)
-                self?.resolvePhoto(nil)
-            }
+            let id = photoRequest.begin(continuation, timeout: photoTimeout)
+            photoToken = id
+            if !stream.capturePhoto(format: .jpeg) { photoRequest.resolve(nil, id: id) }
         }
-        // A photo from the glasses wins; the video frame is only the fallback
-        return photo
+        if let photo {
+            lastCaptureKind = "Glasses photograph"
+            return photo
+        }
+        if camera?.stream === stream, isRunning, latestFrameAt >= requestedAt,
+           Date().timeIntervalSince(latestFrameAt) <= 2,
+           let frame = latestFrame, UIImage(data: frame) != nil, !Self.isNearlyBlack(frame) {
+            lastCaptureKind = "Glasses video-frame fallback"
+            return frame
+        }
+        stopCamera(status: .standby)
+        return nil
     }
 
     private func resolvePhoto(_ data: Data?) {
-        photoWaiter?.resume(returning: data)
-        photoWaiter = nil
+        guard let id = photoToken else { return }
+        photoRequest.resolve(data, id: id)
+        photoToken = nil
     }
 
     // MARK: - Flow
@@ -564,9 +579,11 @@ final class RayBanManager: NSObject, ObservableObject, FrameSource {
         }
         do {
             let permission = try await wearables.checkPermissionStatus(.camera)
+            cameraPermissionLabel = String(describing: permission)
             CameraDiagnostics.shared.log("DAT camera permission=\(permission)")
             if permission != .granted {
                 guard try await wearables.requestPermission(.camera) == .granted else {
+                    cameraPermissionLabel = "Denied"
                     lastCaptureFailure = .permissionMissing
                     connectionStatus = .error("Camera permission denied – allow it in the Meta AI app")
                     return false
@@ -580,6 +597,7 @@ final class RayBanManager: NSObject, ObservableObject, FrameSource {
             connectionStatus = .error("Camera permission not possible – the glasses are switched off or disconnected")
             return false
         }
+        cameraPermissionLabel = "Granted"
         return true
     }
 
@@ -642,6 +660,21 @@ final class RayBanManager: NSObject, ObservableObject, FrameSource {
             try? await Task.sleep(nanoseconds: UInt64((sessionGap - sinceLast) * 1_000_000_000))
         }
         guard !Task.isCancelled, isArmed else { return nil }
+
+        // Establish audio before opening a Meta session. Keep its category stable thereafter.
+        do {
+            try AudioSessionManager.shared.configureForVoiceChat()
+            if !audioSettled {
+                try await Task.sleep(nanoseconds: hfpSettleDelay)
+                audioSettled = true
+            }
+            CameraDiagnostics.shared.log("Audio ready " + AudioSessionManager.shared.diagnosticReport)
+        } catch {
+            lastCaptureFailure = .unknown("Audio session setup failed.")
+            connectionStatus = .error("Audio session setup failed")
+            AudioSessionManager.shared.recordError("Camera audio setup", error: error)
+            return nil
+        }
 
         // 2. Device session
         let session: DeviceSession
@@ -717,12 +750,6 @@ final class RayBanManager: NSObject, ObservableObject, FrameSource {
         sessionHadCamera = true
         subscribe(to: cam)
 
-        // 4. Set up audio over the glasses (HFP) BEFORE starting the stream and let it settle briefly the first time
-        try? AudioSessionManager.shared.configureForVoiceChat()
-        if !audioSettled {
-            try? await Task.sleep(nanoseconds: hfpSettleDelay)
-            audioSettled = true
-        }
         guard !Task.isCancelled, camera === cam else { return }
         cam.stream.start()
     }
@@ -764,7 +791,7 @@ final class RayBanManager: NSObject, ObservableObject, FrameSource {
                     self.latestImage = image
                     self.frameCount += 1
                 }
-                if let jpeg { self.latestFrame = jpeg }
+                if let jpeg { self.latestFrame = jpeg; self.latestFrameAt = Date() }
             }
         }.store(in: streamTokens)
 
@@ -872,6 +899,8 @@ final class RayBanManager: NSObject, ObservableObject, FrameSource {
     /// Release only the camera – the session (and with it the gestures) stays open
     private func stopCamera(status: FrameSourceStatus) {
         resolvePhoto(nil)
+        photoRequest.cancel()
+        latestFrameAt = .distantPast
         streamTokens.clear()
         camera?.stop()
         camera = nil
