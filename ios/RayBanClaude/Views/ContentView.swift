@@ -5,6 +5,8 @@ struct ContentView: View {
     @ObservedObject var viewModel: SessionViewModel
     @Environment(\.scenePhase) private var scenePhase
     @State private var showSettings = false
+    @State private var showTripJournal = false
+    @State private var selectedFindItem: UnifiedItem?
     @State private var textInput = ""
     @State private var hasRequestedPermissions = false
     @State private var showQuickActions = false
@@ -17,6 +19,18 @@ struct ContentView: View {
             }
             .sheet(isPresented: $showSettings) {
                 SettingsView(viewModel: viewModel, rayBanManager: viewModel.rayBanManager, modeManager: viewModel.modeManager)
+            }
+            .sheet(isPresented: $showTripJournal) {
+                NavigationStack {
+                    TripJournalView(tripStore: viewModel.tripStore, itemStore: viewModel.unifiedStore)
+                        .toolbar { ToolbarItem(placement: .topBarLeading) { Button("Done") { showTripJournal = false } } }
+                }
+            }
+            .sheet(item: $selectedFindItem) { item in
+                NavigationStack {
+                    UnifiedItemDetailView(item: item, itemStore: viewModel.unifiedStore)
+                        .toolbar { ToolbarItem(placement: .topBarLeading) { Button("Done") { selectedFindItem = nil } } }
+                }
             }
             .alert("Pair with PC?", isPresented: pairingBinding) {
                 Button("Pair") { viewModel.confirmPairing() }
@@ -52,68 +66,196 @@ struct ContentView: View {
     }
 
     private var gradients: some View {
-        ZStack {
-            VStack {
-                Spacer()
-                LinearGradient(colors: [.clear, Color.hudBackground.opacity(0.65), Color.hudBackground.opacity(0.9)],
-                               startPoint: .top, endPoint: .bottom)
-                    .frame(height: 460)
-            }
-            VStack {
-                LinearGradient(colors: [Color.hudBackground.opacity(0.6), .clear], startPoint: .top, endPoint: .bottom)
-                    .frame(height: 140)
-                Spacer()
-            }
-        }
-        .ignoresSafeArea()
-        .allowsHitTesting(false)
+        // Calm warm scrim over live camera preview only – zero neon gradients
+        Color.hudBackground.opacity(0.42)
+            .ignoresSafeArea()
+            .allowsHitTesting(false)
     }
 
     private var mainColumn: some View {
         VStack(spacing: 0) {
             headerSection
-            Spacer()
+            Spacer(minLength: 8)
             cardsSection
             textInputBar.padding(.horizontal, 16).padding(.top, 10)
-            bottomControls.padding(.vertical, 8)
+            bottomControls.padding(.vertical, 10)
         }
     }
 
     private var headerSection: some View {
-        VStack(spacing: 0) {
-            topBar.padding(.horizontal, 16).padding(.top, 4)
-            modeSelector.padding(.top, 6)
+        VStack(spacing: 8) {
+            topBar.padding(.horizontal, 16).padding(.top, 6)
+            if !viewModel.offlineQueue.isOnline {
+                offlineStrip.padding(.horizontal, 16)
+            }
+            if let trip = viewModel.tripStore.activeTrip {
+                tripStrip(trip).padding(.horizontal, 16)
+            }
+            if let focus = currentFindItem {
+                currentFindCard(focus).padding(.horizontal, 16)
+            }
             ThriftScanBar(viewModel: viewModel, scanner: viewModel.thriftScanner,
                           modeManager: viewModel.modeManager, priceStore: viewModel.priceStore)
             StylistScanBar(viewModel: viewModel, scanner: viewModel.stylistScanner, modeManager: viewModel.modeManager,
                            store: viewModel.stylistStore, priceStore: viewModel.priceStore)
             if !viewModel.phoneActions.timers.isEmpty {
                 TimersBar(timers: viewModel.phoneActions.timers) { viewModel.phoneActions.cancel($0) }
-                    .padding(.top, 6)
-            }
-            if showQuickActions {
-                quickActionBar.padding(.top, 6).transition(.opacity)
             }
             if !viewModel.canTalk && !viewModel.config.isConfigured && !viewModel.config.hasDirectKey {
-                pairingHint.padding(.horizontal, 16).padding(.top, 12)
+                pairingHint.padding(.horizontal, 16)
             }
         }
     }
 
+    private var currentFindItem: UnifiedItem? {
+        guard let id = viewModel.currentFocusItemId else { return nil }
+        return viewModel.unifiedStore.items.first { $0.id == id }
+    }
+
+    private var offlineStrip: some View {
+        HStack(spacing: 8) {
+            Image(systemName: "wifi.slash")
+                .font(.subheadline)
+                .foregroundStyle(Color.hudWarn)
+            Text("Signal is weak, sir. Scanning on-device (\(viewModel.offlineQueue.pendingCount) queued).")
+                .font(.caption)
+                .foregroundStyle(Color.hudInk)
+            Spacer()
+        }
+        .padding(.horizontal, 12)
+        .padding(.vertical, 8)
+        .hudPanel(border: Color.hudWarn.opacity(0.6))
+    }
+
+    private func tripStrip(_ trip: TripRecord) -> some View {
+        let basket = viewModel.unifiedStore.basket(inTrip: trip.id)
+        let tagSum = basket.compactMap(\.tagPrice).reduce(0, +)
+        let valSum = basket.map(\.estimatedValue).reduce(0, +)
+        return Button { showTripJournal = true } label: {
+            HStack(spacing: 10) {
+                Image(systemName: "bag")
+                    .font(.subheadline)
+                    .foregroundStyle(Color.hudCyan)
+                VStack(alignment: .leading, spacing: 2) {
+                    Text(trip.storeName)
+                        .font(.hudDisplay(15, weight: .medium))
+                        .foregroundStyle(Color.hudInk)
+                    Text("\(basket.count) in basket · Tag CA$\(Int(tagSum.rounded())) · Est. CA$\(Int(valSum.rounded()))")
+                        .font(.tailoredNumber(12, weight: .regular))
+                        .foregroundStyle(Color.hudMuted)
+                }
+                Spacer()
+                if trip.budget > 0 {
+                    let left = max(0, trip.budget - tagSum)
+                    Text("CA$\(Int(left.rounded())) left")
+                        .font(.tailoredNumber(12, weight: .medium))
+                        .foregroundStyle(tagSum > trip.budget ? Color.hudBad : Color.hudMuted)
+                }
+                Image(systemName: "chevron.right")
+                    .font(.caption)
+                    .foregroundStyle(Color.hudMuted)
+            }
+            .padding(.horizontal, 14)
+            .padding(.vertical, 10)
+            .hudPanel()
+        }
+        .buttonStyle(.plain)
+        .accessibilityLabel("Active trip at \(trip.storeName), \(basket.count) items in basket")
+    }
+
+    private func currentFindCard(_ item: UnifiedItem) -> some View {
+        Button { selectedFindItem = item } label: {
+            HStack(spacing: 12) {
+                if let file = item.photoFiles.first, let url = viewModel.unifiedStore.photoURL(file: file),
+                   let ui = UIImage(contentsOfFile: url.path) {
+                    Image(uiImage: ui)
+                        .resizable()
+                        .scaledToFill()
+                        .frame(width: 54, height: 54)
+                        .clipShape(RoundedRectangle(cornerRadius: 8, style: .continuous))
+                } else {
+                    RoundedRectangle(cornerRadius: 8, style: .continuous)
+                        .fill(Color.hudBackground)
+                        .frame(width: 54, height: 54)
+                        .overlay(Image(systemName: "tshirt").foregroundStyle(Color.hudMuted))
+                }
+                VStack(alignment: .leading, spacing: 3) {
+                    Text(item.title)
+                        .font(.hudDisplay(16, weight: .medium))
+                        .foregroundStyle(Color.hudInk)
+                        .lineLimit(1)
+                    HStack(spacing: 8) {
+                        if let ev = item.priceEvidence, ev.median > 0 {
+                            Text(ev.displayRange).font(.tailoredNumber(12, weight: .medium)).foregroundStyle(Color.hudInk)
+                        } else if !item.resaleText.isEmpty {
+                            Text(item.resaleText).font(.caption).foregroundStyle(Color.hudInk)
+                        }
+                        if !item.conditionGrade.isEmpty {
+                            Text("Grade \(item.conditionGrade)")
+                                .font(.caption.weight(.semibold))
+                                .foregroundStyle(item.conditionGrade == "A" || item.conditionGrade == "B" ? Color.hudOK : Color.hudWarn)
+                        }
+                        if !item.size.isEmpty {
+                            Text(item.size).font(.caption).foregroundStyle(Color.hudMuted)
+                        }
+                    }
+                    if !item.verdict.isEmpty {
+                        Text(item.verdict.capitalized)
+                            .font(.caption.weight(.medium))
+                            .foregroundStyle(item.verdict.lowercased().contains("grab") ? Color.hudOK : Color.hudMuted)
+                    }
+                }
+                Spacer(minLength: 0)
+                Image(systemName: "chevron.right").font(.caption).foregroundStyle(Color.hudMuted)
+            }
+            .padding(12)
+            .hudPanel()
+        }
+        .buttonStyle(.plain)
+        .accessibilityLabel("Current find: \(item.title)")
+    }
+
     private var cardsSection: some View {
-        VStack(spacing: 0) {
+        VStack(spacing: 8) {
+            if !viewModel.lastSpokenText.isEmpty || viewModel.transcript.contains(where: { $0.role == .user }) {
+                jarvisLastLineCard.padding(.horizontal, 16)
+            }
             if !viewModel.transcript.isEmpty {
                 TranscriptView(messages: viewModel.transcript, fileRequest: viewModel.bridge.fileRequest)
-                    .frame(maxHeight: 300)
+                    .frame(maxHeight: 200)
                     .padding(.horizontal, 12)
-                    .transition(.move(edge: .bottom).combined(with: .opacity))
             }
             if !viewModel.currentTranscription.isEmpty {
-                liveTranscriptionBanner.padding(.horizontal, 16).padding(.top, 8)
+                liveTranscriptionBanner.padding(.horizontal, 16)
             }
             promptCards
             bannerStack
         }
+    }
+
+    /// Jarvis's last spoken line in Apple New York serif, with user's last request quietly underneath
+    private var jarvisLastLineCard: some View {
+        let lastUser = viewModel.transcript.last(where: { $0.role == .user })?.text
+        let jarvisLine = viewModel.lastSpokenText.isEmpty
+            ? (viewModel.transcript.last(where: { $0.role == .assistant })?.text ?? "")
+            : viewModel.lastSpokenText
+        return VStack(alignment: .leading, spacing: 6) {
+            if !jarvisLine.isEmpty {
+                Text(jarvisLine)
+                    .font(.hudDisplay(19, weight: .regular))
+                    .foregroundStyle(Color.hudInk)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
+            if let lastUser, !lastUser.isEmpty {
+                Text("You: \(lastUser)")
+                    .font(.footnote)
+                    .foregroundStyle(Color.hudMuted)
+                    .lineLimit(2)
+            }
+        }
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .padding(14)
+        .hudPanel()
     }
 
     /// Follow-up questions: call/message/navigation and tool approvals
@@ -281,69 +423,74 @@ struct ContentView: View {
         }
     }
 
-    // MARK: - Status bar
+    // MARK: - Quiet Status Line + Compact Mode Menu (no neon chips)
 
     private var topBar: some View {
-        HStack(spacing: 8) {
+        HStack(spacing: 10) {
             HStack(spacing: 6) {
                 Circle()
                     .fill(routeColor)
                     .frame(width: 7, height: 7)
-                    .shadow(color: routeColor, radius: 4)
-                Image(systemName: routeIcon)
-                    .font(.system(size: 11, weight: .medium))
-                    .foregroundStyle(Color.hudCyan)
                 Text(routeLabel)
-                    .font(.hudMono(11, weight: .semibold))
-                    .textCase(.uppercase)
-                    .tracking(0.8)
-                    .lineLimit(1)
-                    .fixedSize()
+                    .font(.footnote.weight(.medium))
+                    .foregroundStyle(Color.hudInk)
+                Text("·").foregroundStyle(Color.hudMuted)
                 Image(systemName: viewModel.activeFrameSource.icon)
-                    .font(.system(size: 11, weight: .medium))
-                    .foregroundStyle(frameSourceColor)
+                    .font(.footnote)
+                    .foregroundStyle(Color.hudMuted)
                 if viewModel.activeFrameSource == .rayBan {
                     BatteryBadge(rayBanManager: viewModel.rayBanManager)
                 }
-            }
-            .padding(.horizontal, 10)
-            .padding(.vertical, 8)
-            .hudPanel(border: .hudLineStrong)
-            .accessibilityElement(children: .combine)
-            .accessibilityLabel(routeAccessibility)
-
-            HStack(spacing: 6) {
-                stateIcon
-                    .font(.system(size: 11, weight: .medium))
-                    .hudGlow(stateColor, radius: 4)
+                Text("·").foregroundStyle(Color.hudMuted)
                 Text(viewModel.state.rawValue)
-                    .font(.hudMono(11, weight: .semibold))
-                    .textCase(.uppercase)
-                    .tracking(0.8)
+                    .font(.footnote)
+                    .foregroundStyle(stateColor)
                     .lineLimit(1)
-                    .fixedSize()
             }
-            .foregroundStyle(stateColor)
-            .padding(.horizontal, 10)
+            .padding(.horizontal, 12)
             .padding(.vertical, 8)
-            .hudPanel(border: stateColor.opacity(0.5))
+            .hudPanel()
+            .accessibilityElement(children: .combine)
+            .accessibilityLabel("\(routeAccessibility), \(viewModel.state.rawValue)")
 
-            Spacer(minLength: 0)
+            Spacer(minLength: 4)
+
+            Menu {
+                ForEach(viewModel.modeManager.visibleModes) { mode in
+                    Button {
+                        haptic(.light)
+                        viewModel.modeManager.setActiveMode(mode)
+                    } label: {
+                        Label(mode.name, systemImage: mode.icon)
+                    }
+                }
+            } label: {
+                HStack(spacing: 4) {
+                    Text(viewModel.modeManager.activeMode.name)
+                        .font(.footnote.weight(.medium))
+                        .foregroundStyle(Color.hudInk)
+                    Image(systemName: "chevron.up.chevron.down")
+                        .font(.caption2)
+                        .foregroundStyle(Color.hudMuted)
+                }
+                .padding(.horizontal, 10)
+                .padding(.vertical, 8)
+                .hudPanel()
+            }
+            .accessibilityLabel("Mode: \(viewModel.modeManager.activeMode.name)")
 
             Button {
                 haptic(.light)
                 showSettings = true
             } label: {
-                Image(systemName: "gearshape.fill")
-                    .font(.system(size: 15, weight: .medium))
-                    .foregroundStyle(Color.hudCyan)
-                    .hudGlow(radius: 4)
+                Image(systemName: "gearshape")
+                    .font(.system(size: 16, weight: .regular))
+                    .foregroundStyle(Color.hudInk)
                     .frame(width: 36, height: 36)
-                    .hudPanel(border: .hudLineStrong)
+                    .hudPanel()
             }
             .accessibilityLabel("Settings")
         }
-        .foregroundStyle(Color.hudInk)
     }
 
     private var pairingHint: some View {
@@ -496,13 +643,13 @@ struct ContentView: View {
                 viewModel.resetConversation()
             } label: {
                 VStack(spacing: 4) {
-                    Image(systemName: "arrow.counterclockwise").font(.system(size: 18, weight: .medium))
-                    Text("New").font(.hudMono(10, weight: .semibold)).textCase(.uppercase).tracking(1)
+                    Image(systemName: "arrow.counterclockwise").font(.system(size: 18, weight: .regular))
+                    Text("New").font(.caption)
                 }
                 .foregroundStyle(Color.hudMuted)
                 .frame(maxWidth: .infinity)
             }
-            .accessibilityLabel("Reset conversation")
+            .accessibilityLabel("New conversation")
 
             micButton
 
@@ -512,28 +659,23 @@ struct ContentView: View {
             } label: {
                 VStack(spacing: 4) {
                     Image(systemName: viewModel.activeFrameSource.icon)
-                        .font(.system(size: 18, weight: .medium))
-                        .foregroundStyle(frameSourceColor)
-                        .hudGlow(frameSourceColor, radius: 4)
+                        .font(.system(size: 18, weight: .regular))
+                        .foregroundStyle(Color.hudInk)
                     Text(viewModel.activeFrameSource.shortLabel)
-                        .font(.hudMono(10, weight: .semibold))
-                        .textCase(.uppercase)
-                        .tracking(1)
+                        .font(.caption)
                         .foregroundStyle(Color.hudMuted)
                 }
                 .frame(maxWidth: .infinity)
             }
             .accessibilityLabel("Switch camera, currently \(viewModel.activeFrameSource.rawValue)")
         }
-        .padding(.horizontal, 24)
-        // Room for the reactor rings around the microphone button
-        .padding(.vertical, 18)
-        .hudPanel(border: .hudLineStrong)
-        .overlay(HUDCorners(length: 10).stroke(Color.hudCyan.opacity(0.8), lineWidth: 1.5))
-        .padding(.horizontal, 12)
+        .padding(.horizontal, 20)
+        .padding(.vertical, 14)
+        .hudPanel()
+        .padding(.horizontal, 16)
     }
 
-    /// Microphone button; in standby ("Say 'Hey Claude'") reactor rings rotate around it
+    /// Clean circular mic button (flat surface, antique brass primary accent, pulse ONLY while listening)
     private var micButton: some View {
         Button {
             haptic(viewModel.state == .speaking ? .rigid : .medium)
@@ -547,20 +689,17 @@ struct ContentView: View {
         } label: {
             ZStack {
                 Circle()
-                    .fill(RadialGradient(colors: [micButtonColor, micButtonColor.opacity(0.55)],
-                                         center: .center, startRadius: 6, endRadius: 40))
-                    .overlay(Circle().strokeBorder(micButtonColor, lineWidth: 1.5))
-                    .shadow(color: micButtonColor.opacity(micIsDimmed ? 0 : 0.6), radius: 16)
+                    .fill(micButtonColor)
                 if viewModel.isProcessing && viewModel.state == .thinking {
                     ProgressView().tint(micIconColor)
                 } else {
                     Image(systemName: micButtonIcon)
-                        .font(.system(size: 26, weight: .semibold))
+                        .font(.system(size: 24, weight: .regular))
                         .foregroundStyle(micIconColor)
                         .contentTransition(.symbolEffect(.replace))
                 }
             }
-            .frame(width: 72, height: 72)
+            .frame(width: 68, height: 68)
             .background { micHalo }
             .contentShape(Circle())
         }
@@ -571,16 +710,10 @@ struct ContentView: View {
 
     @ViewBuilder
     private var micHalo: some View {
-        switch viewModel.state {
-        case .standby:
-            ReactorRings(diameter: 112).transition(.opacity)
-        case .listening:
+        if viewModel.state == .listening {
             ListeningPulse(color: .hudBad)
-        default:
-            Circle()
-                .strokeBorder(Color.hudLineStrong, lineWidth: HUDMetrics.hairline)
-                .frame(width: 88, height: 88)
-                .allowsHitTesting(false)
+        } else {
+            EmptyView()
         }
     }
 

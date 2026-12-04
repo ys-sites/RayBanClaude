@@ -12,6 +12,10 @@ struct SettingsView: View {
     @State private var isTesting = false
     @State private var showRayBanInstructions = false
     @State private var showAddCustomMode = false
+    @State private var weatherCity = WeatherService.cityName
+    @State private var bargeInEnabled = true
+    @State private var unifiedExportURL: URL?
+    @State private var dataNotice: String?
 
     private let accent = Color.hudCyan
 
@@ -19,21 +23,29 @@ struct SettingsView: View {
         NavigationStack {
             List {
                 Group {
-                    connectionSection
-                    directSection
-                    memorySection
-                    modesSection
+                    // 1. Jarvis (voice, persona, wake word, barge-in)
+                    voiceSection
+                    voiceEngineSection
+                    // 2. Glasses (Ray-Ban Meta & Camera)
+                    rayBanSection
+                    cameraSection
+                    // 3. Shopping (Trips, My stores, Thrift, Price data)
+                    shoppingSection
                     ThriftSettingsSection(store: viewModel.thriftStore, scanner: viewModel.thriftScanner,
                                           priceStore: viewModel.priceStore)
+                    PriceDataSettingsSection(store: viewModel.priceStore, likedStore: viewModel.likedStore,
+                                             calendar: viewModel.calendarProvider)
+                    // 4. Style (Profile, Closet, Shortlist, Memory, Modes)
                     StylistSettingsSection(viewModel: viewModel, store: viewModel.stylistStore,
                                            scanner: viewModel.stylistScanner, styleStore: viewModel.styleStore,
                                            priceStore: viewModel.priceStore)
-                    PriceDataSettingsSection(store: viewModel.priceStore, likedStore: viewModel.likedStore,
-                                             calendar: viewModel.calendarProvider)
-                    cameraSection
-                    rayBanSection
-                    voiceSection
-                    voiceEngineSection
+                    memorySection
+                    modesSection
+                    // 5. Data (Usage, Unified Archive, Weekly auto-backup, Weather city)
+                    dataSection
+                    // 6. Connection (PC, Direct API key, About)
+                    connectionSection
+                    directSection
                     aboutSection
                 }
                 .hudSection()
@@ -43,6 +55,10 @@ struct SettingsView: View {
             .hudList()
             .sheet(isPresented: $showRayBanInstructions) { RayBanInstructionsView() }
             .sheet(isPresented: $showAddCustomMode) { AddCustomModeView(modeManager: modeManager) }
+            .onAppear {
+                portText = String(viewModel.config.gatewayPort)
+                bargeInEnabled = viewModel.speechManager.bargeInEnabled
+            }
             .toolbar {
                 ToolbarItem(placement: .topBarLeading) {
                     Button("Done") { dismiss() }.fontWeight(.semibold)
@@ -56,6 +72,64 @@ struct SettingsView: View {
                 }
             }
             .onAppear { portText = String(viewModel.config.gatewayPort) }
+        }
+    }
+
+    // MARK: - Shopping & Data (Tailored grouping)
+
+    private var shoppingSection: some View {
+        Section {
+            NavigationLink {
+                TripJournalView(tripStore: viewModel.tripStore, itemStore: viewModel.unifiedStore)
+            } label: {
+                LabeledContent("Trip journal", value: "\(viewModel.tripStore.trips.count) trips")
+            }
+            NavigationLink {
+                MyStoresView(tripStore: viewModel.tripStore)
+            } label: {
+                LabeledContent("My stores", value: "\(viewModel.tripStore.stores.count)")
+            }
+            LabeledContent("Unified items", value: "\(viewModel.unifiedStore.items.count)")
+        } header: {
+            HUDLabel("Shopping")
+        } footer: {
+            Text("Trips, basket totals, and store notes stay on this iPhone.")
+        }
+    }
+
+    private var dataSection: some View {
+        Section {
+            NavigationLink {
+                UsageView(tracker: viewModel.usageTracker)
+            } label: {
+                LabeledContent("Usage & cost (CAD)", value: usageSummaryText)
+            }
+            Toggle("Weekly auto-backup to Files", isOn: Binding(
+                get: { viewModel.unifiedStore.weeklyAutoBackupEnabled },
+                set: { viewModel.unifiedStore.weeklyAutoBackupEnabled = $0 }
+            ))
+            LabeledContent("Weather city") {
+                TextField("Montreal", text: $weatherCity)
+                    .multilineTextAlignment(.trailing)
+                    .onSubmit { WeatherService.cityName = weatherCity }
+            }
+            Button("Export unified archive") {
+                if let url = try? viewModel.unifiedStore.exportArchive(
+                    trips: viewModel.tripStore.trips,
+                    stores: viewModel.tripStore.stores,
+                    profile: viewModel.styleStore.profile
+                ) {
+                    unifiedExportURL = url
+                    dataNotice = "Backup ready at \(url.lastPathComponent)"
+                }
+            }
+            if let dataNotice {
+                Text(dataNotice).font(.caption).foregroundStyle(Color.hudMuted)
+            }
+        } header: {
+            HUDLabel("Data")
+        } footer: {
+            Text("Open-Meteo weather uses rounded city coordinates only, with no API key.")
         }
     }
 
@@ -358,6 +432,8 @@ struct SettingsView: View {
                 Slider(value: $viewModel.config.speechPauseThreshold, in: 0.5...3.0, step: 0.25)
             }
             Toggle("Wake word \"Hey Jarvis\"", isOn: $viewModel.config.wakeWordEnabled)
+            Toggle("Allow interrupting Jarvis mid-sentence (Barge-in)", isOn: $bargeInEnabled)
+                .onChange(of: bargeInEnabled) { _, on in viewModel.speechManager.bargeInEnabled = on }
             Toggle("Keep listening briefly after the answer", isOn: $viewModel.config.autoListen)
             Toggle("Keep listening when the iPhone is locked", isOn: $viewModel.config.listenWhenLocked)
             Toggle("Keep display on while the app is open", isOn: $viewModel.config.keepScreenOn)
@@ -366,7 +442,7 @@ struct SettingsView: View {
                 ForEach(VoiceQuality.allCases) { Text($0.label).tag($0) }
             }
         } header: {
-            HUDLabel("Language & Voice")
+            HUDLabel("Jarvis")
         } footer: {
             Text((viewModel.config.wakeWordEnabled
                   ? "With the wake word the app listens hands-free – like Meta AI, even with the iPhone locked in your pocket (the orange microphone dot then appears at the top right). Say \"Hey Jarvis\" and then your question. Recognition runs only on the iPhone. "

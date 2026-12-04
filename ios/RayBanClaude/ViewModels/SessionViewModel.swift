@@ -5,11 +5,11 @@ import UIKit
 import MWDATCore
 
 enum SessionState: String {
-    case disconnected = "Disconnected"
-    case idle = "Ready"
-    case standby = "Say \"Hey Jarvis\""
-    case listening = "Listening"
-    case thinking = "Thinking"
+    case disconnected = "Offline"
+    case idle = "Ready, sir."
+    case standby = "Standby"
+    case listening = "Listening, sir."
+    case thinking = "Thinking, sir."
     case speaking = "Speaking"
 }
 
