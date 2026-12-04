@@ -42,8 +42,8 @@ struct CameraCalibration: Codable, Equatable, Sendable {
         rackGaze: CGPoint(x: 0.52, y: 0.38),
         closeUpGaze: CGPoint(x: 0.56, y: 0.30),
         rollOffsetDegrees: 0,
-        cropFraction: 0.60,
-        wideEyeLevel: false,
+        cropFraction: 0.78,
+        wideEyeLevel: true,
         rollCorrectionEnabled: true,
         showLastScanCrop: false,
         calibratedAt: nil

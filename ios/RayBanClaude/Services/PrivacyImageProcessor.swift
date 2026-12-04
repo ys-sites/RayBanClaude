@@ -19,25 +19,37 @@ enum PrivacyImageProcessor {
     }
 
     /// Detects faces on-device and blurs them before saving thumbnails to Finds, Shortlist, Closet, or Liked items.
+    /// Returns the image unchanged when blurring is off or no face is found. Callers that must never
+    /// persist an unblurred image on failure should use `sanitizeForStorageOrNil` instead.
     static func sanitizeForStorage(_ image: UIImage, requireBlur: Bool = false) -> UIImage {
         guard requireBlur || blurFacesEnabled else { return image }
         guard let cg = ImageTools.cgImage(of: image) else { return image }
-        let faces = detectFaceRects(in: cg)
+        guard let faces = detectFaceRects(in: cg) else { return image }
         guard !faces.isEmpty else { return image }
         return blur(cgImage: cg, normalizedFaceRects: faces) ?? image
     }
 
+    /// Strict variant: returns nil when face detection or blurring fails, so callers never persist
+    /// an unsafe unblurred image as a fallback. Returns the image when no face is found.
+    static func sanitizeForStorageOrNil(_ image: UIImage) -> UIImage? {
+        guard let cg = ImageTools.cgImage(of: image) else { return nil }
+        guard let faces = detectFaceRects(in: cg) else { return nil }
+        guard !faces.isEmpty else { return image }
+        return blur(cgImage: cg, normalizedFaceRects: faces)
+    }
+
     /// Never sends frames with a clearly visible face to external image APIs (eBay image search, Google Vision).
     /// Attempts to crop cleanly below the face to the garment region; returns nil if no clean garment crop exists.
+    /// Also returns nil when face detection itself fails, instead of sending an unchecked image out.
     static func sanitizeForExternalAPI(_ image: UIImage) -> UIImage? {
-        guard let cg = ImageTools.cgImage(of: image) else { return image }
-        let faces = detectFaceRects(in: cg)
+        guard let cg = ImageTools.cgImage(of: image) else { return nil }
+        guard let faces = detectFaceRects(in: cg) else { return nil }
         guard !faces.isEmpty else { return image }
 
         // Check if any clearly visible face is present (>= 2.5% of image area)
         let clearFaces = faces.filter { $0.width * $0.height >= 0.025 }
         guard !clearFaces.isEmpty else {
-            return blur(cgImage: cg, normalizedFaceRects: faces) ?? image
+            return blur(cgImage: cg, normalizedFaceRects: faces)
         }
 
         // Vision coordinates have origin at bottom-left: find the lowest face bottom edge (smallest minY)
@@ -58,13 +70,14 @@ enum PrivacyImageProcessor {
         return UIImage(cgImage: cropped)
     }
 
-    private static func detectFaceRects(in cgImage: CGImage) -> [CGRect] {
+    /// Returns nil when Vision face detection fails, so callers can fail safely instead of assuming no faces.
+    private static func detectFaceRects(in cgImage: CGImage) -> [CGRect]? {
         let request = VNDetectFaceRectanglesRequest()
         let handler = VNImageRequestHandler(cgImage: cgImage, orientation: .up)
         do {
             try handler.perform([request])
         } catch {
-            return []
+            return nil
         }
         return (request.results ?? []).map(\.boundingBox)
     }

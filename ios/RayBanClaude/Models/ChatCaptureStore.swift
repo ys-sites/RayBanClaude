@@ -17,12 +17,16 @@ struct ChatCaptureItem: Codable, Identifiable, Equatable, Sendable {
     /// Normalized 0–1 top-left rect of the gaze window drawn over `fullFile`
     let gazeBox: CGRect
     let rollAppliedDegrees: Double
-    /// True = "eye level ✓", false = "check calibration ⚠️" (edge-clamped or full-frame fallback)
+    /// True = "eye level ✓", false = "check calibration ⚠️" (edge-clamped, full-frame fallback, or unverified calibration)
     let eyeLevelOK: Bool
+    /// True only when calibration was verified at capture time (eye level confirmed)
+    var calibrationVerified: Bool = false
     let warningReason: String?
 
     var statusLabel: String {
-        eyeLevelOK ? "eye level ✓" : "check calibration ⚠️"
+        if eyeLevelOK { return "eye level ✓" }
+        if !calibrationVerified { return "not calibrated ⚠️" }
+        return "check calibration ⚠️"
     }
 }
 
@@ -60,6 +64,7 @@ final class ChatCaptureStore: ObservableObject {
 
     /// Saves a face-blurred full frame + exact sent crop and returns the capture record.
     /// Never stores un-blurred images: runs `PrivacyImageProcessor.sanitizeForStorage` first.
+    /// When `sentJPEG` is provided, the crop file is that exact API payload, not a re-encode.
     @discardableResult
     func record(
         fullImage: UIImage,
@@ -70,7 +75,9 @@ final class ChatCaptureStore: ObservableObject {
         sourceLabel: String = "👓 Glasses",
         wasClampedHard: Bool,
         usedFullFrameFallback: Bool = false,
-        addToRecentStrip: Bool = false
+        addToRecentStrip: Bool = false,
+        calibrationVerified: Bool = false,
+        sentJPEG: Data? = nil
     ) -> ChatCaptureItem {
         let id = UUID()
         let safeFull = PrivacyImageProcessor.sanitizeForStorage(ImageTools.normalizedUp(fullImage), requireBlur: true)
@@ -79,13 +86,19 @@ final class ChatCaptureStore: ObservableObject {
         let fullName = "\(id.uuidString)-full.jpg"
         let cropName = "\(id.uuidString)-crop.jpg"
         saveImage(safeFull, fileName: fullName)
-        saveImage(safeCrop, fileName: cropName)
+        if let sentJPEG {
+            saveJPEGData(sentJPEG, fileName: cropName)
+        } else {
+            saveImage(safeCrop, fileName: cropName)
+        }
 
         let warning: String?
         if usedFullFrameFallback {
             warning = "Used full-frame fallback — gaze crop missed the item"
         } else if wasClampedHard {
             warning = "Gaze window hit frame edge — check calibration"
+        } else if !calibrationVerified {
+            warning = "Calibration not verified — eye level not confirmed"
         } else {
             warning = nil
         }
@@ -100,6 +113,7 @@ final class ChatCaptureStore: ObservableObject {
             gazeBox: gazeBox,
             rollAppliedDegrees: rollAppliedDegrees,
             eyeLevelOK: warning == nil,
+            calibrationVerified: calibrationVerified,
             warningReason: warning
         )
 
@@ -150,6 +164,13 @@ final class ChatCaptureStore: ObservableObject {
         }
         guard let url = folder?.appendingPathComponent(fileName),
               let data = resized.jpegData(compressionQuality: Self.jpegQuality) else { return }
+        try? data.write(to: url, options: [.atomic, .completeFileProtectionUnlessOpen])
+    }
+
+    /// Writes already-encoded JPEG bytes verbatim (the exact payload sent to the API).
+    private func saveJPEGData(_ data: Data, fileName: String) {
+        if let image = UIImage(data: data) { memoryCache[fileName] = image }
+        guard let url = folder?.appendingPathComponent(fileName) else { return }
         try? data.write(to: url, options: [.atomic, .completeFileProtectionUnlessOpen])
     }
 

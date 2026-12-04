@@ -1,6 +1,6 @@
 import SwiftUI
 
-/// Settings → Usage screen: per-session and per-day scan counts, Claude calls, price lookups,
+/// Settings → Usage screen: per-session, per-day and all-time scan counts, Claude calls, price lookups,
 /// web searches, prompt cache hit rate, estimated cost in CAD, and cost per hour of scanning.
 struct UsageView: View {
     @ObservedObject var tracker: UsageTracker
@@ -13,8 +13,11 @@ struct UsageView: View {
             bucketSection(title: "Today", bucket: tracker.today, resetLabel: "Reset today") {
                 tracker.resetToday()
             }
+            bucketSection(title: "All time", bucket: tracker.allTime, resetLabel: "Reset all time") {
+                tracker.resetAllTime()
+            }
             Section {
-                Text("Costs are estimated from Anthropic's reported token counts using USD → CAD \(String(format: "%.2f", UsageTracker.Bucket.usdToCAD)). On-device Apple Vision skips, 20 s frame deduplication, and 7-day price cache hits are free.")
+                Text("Costs are estimated from Anthropic's reported token counts using USD → CAD \(String(format: "%.2f", UsageTracker.Bucket.usdToCAD)). On-device Apple Vision skips, 20 s frame deduplication, and 7-day price cache hits are free. PC / Claude-subscription use is NOT counted here — only direct API (No PC) calls made on this iPhone are counted.")
                     .font(.caption)
                     .foregroundStyle(Color.hudMuted)
             }

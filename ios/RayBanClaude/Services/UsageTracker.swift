@@ -1,6 +1,6 @@
 import Foundation
 
-/// Tracks session and daily API usage, prompt-cache efficiency, price lookups, web searches,
+/// Tracks session, daily and all-time API usage, prompt-cache efficiency, price lookups, web searches,
 /// and estimated cost in CAD (plus cost per hour of live scanning) for Settings → Usage.
 @MainActor
 final class UsageTracker: ObservableObject {
@@ -61,8 +61,10 @@ final class UsageTracker: ObservableObject {
 
     @Published private(set) var session = Bucket()
     @Published private(set) var today = Bucket()
+    @Published private(set) var allTime = Bucket()
 
     private static let storageKey = "RayBanClaudeUsageTodayV1"
+    private static let allTimeKey = "RayBanClaudeUsageAllTimeV1"
     private var dayKey: String
     private var activeScanStart: Date?
 
@@ -74,6 +76,10 @@ final class UsageTracker: ObservableObject {
            stored.dayKey == currentDay {
             self.today = stored.bucket
         }
+        if let data = UserDefaults.standard.data(forKey: Self.allTimeKey),
+           let stored = try? JSONDecoder().decode(Bucket.self, from: data) {
+            self.allTime = stored
+        }
     }
 
     // MARK: - Recording
@@ -82,14 +88,18 @@ final class UsageTracker: ObservableObject {
         rollDayIfNeeded()
         session.recordClaude(usage: usage, model: model, isScan: isScan)
         today.recordClaude(usage: usage, model: model, isScan: isScan)
+        allTime.recordClaude(usage: usage, model: model, isScan: isScan)
         saveToday()
+        saveAllTime()
     }
 
     func recordOnDeviceSkip() {
         rollDayIfNeeded()
         session.onDeviceSkipped += 1
         today.onDeviceSkipped += 1
+        allTime.onDeviceSkipped += 1
         saveToday()
+        saveAllTime()
     }
 
     func recordPriceLookup(fromCache: Bool) {
@@ -97,11 +107,14 @@ final class UsageTracker: ObservableObject {
         if fromCache {
             session.priceCacheHits += 1
             today.priceCacheHits += 1
+            allTime.priceCacheHits += 1
         } else {
             session.priceLookups += 1
             today.priceLookups += 1
+            allTime.priceLookups += 1
         }
         saveToday()
+        saveAllTime()
     }
 
     func scanStarted() {
@@ -134,6 +147,13 @@ final class UsageTracker: ObservableObject {
         saveToday()
     }
 
+    func resetAllTime() {
+        flushActiveScanTime()
+        if activeScanStart != nil { activeScanStart = Date() }
+        allTime = Bucket()
+        saveAllTime()
+    }
+
     // MARK: - Helpers
 
     private func flushActiveScanTime() {
@@ -143,7 +163,9 @@ final class UsageTracker: ObservableObject {
         rollDayIfNeeded()
         session.scanSeconds += elapsed
         today.scanSeconds += elapsed
+        allTime.scanSeconds += elapsed
         saveToday()
+        saveAllTime()
     }
 
     private func rollDayIfNeeded() {
@@ -157,6 +179,12 @@ final class UsageTracker: ObservableObject {
         let payload = StoredDay(dayKey: dayKey, bucket: today)
         if let data = try? JSONEncoder().encode(payload) {
             UserDefaults.standard.set(data, forKey: Self.storageKey)
+        }
+    }
+
+    private func saveAllTime() {
+        if let data = try? JSONEncoder().encode(allTime) {
+            UserDefaults.standard.set(data, forKey: Self.allTimeKey)
         }
     }
 

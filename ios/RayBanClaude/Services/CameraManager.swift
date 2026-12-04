@@ -85,8 +85,10 @@ final class CameraManager: NSObject, ObservableObject, FrameSource {
     }
 
     func capturePhoto() async -> Data? {
-        guard isRunning else { return latestFrame }
-        return await processor.nextFrame(quality: 0.92) ?? latestFrame
+        // Never return a stale cached frame: when the camera is not running
+        // there is no fresh frame, so report none instead of an old one.
+        guard isRunning else { return nil }
+        return await processor.nextFrame(quality: 0.92)
     }
 
     /// The iPhone camera runs as a viewfinder anyway while the app is open
@@ -147,8 +149,7 @@ final class CameraManager: NSObject, ObservableObject, FrameSource {
         let now = Date()
         if value == lastCodeValue && now.timeIntervalSince(lastCodeTime) < codeDebounceInterval { return }
         lastCodeValue = value
-        lastCodeTime = now
-        lastDetectedCode = DetectedCode(type: type, value: value, timestamp: now)
+        lastCodeTime = Date()
         UIImpactFeedbackGenerator(style: .medium).impactOccurred()
     }
 }
