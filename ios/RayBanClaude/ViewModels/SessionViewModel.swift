@@ -600,7 +600,9 @@ final class SessionViewModel: ObservableObject {
         return config.wakeWordEnabled ? .standby : .idle
     }
 
-    /// Back to the resting state – with wake word, waits briefly then auto-disables glasses audio after 30 s idle.
+    /// Back to the resting state – with the wake word on, listening stays armed
+    /// (foreground and, when background listening is on, in the background too).
+    /// Without the wake word, the microphone is released.
     func goIdle() {
         guard !speechManager.isSpeaking else { return }
         if typedConversation {
@@ -675,6 +677,23 @@ final class SessionViewModel: ObservableObject {
 
     // MARK: - Foreground / Background
 
+    /// Re-arm wake-word listening for the background. The audio engine and
+    /// recognition keep running while the app is backgrounded (audio
+    /// background mode), but only if listening is actually armed when the app
+    /// backgrounds — a foreground "no"/dismiss can leave it asleep.
+    /// Honest limit: this only works while the app is alive in the
+    /// background. If the user force-closes the app (swipes it away), iOS
+    /// terminates it and listening stops until the app is reopened — no code
+    /// in the app can change that.
+    private func armBackgroundListening() {
+        guard config.listenWhenLocked, config.wakeWordEnabled, canTalk,
+              !speechManager.isSpeaking, !isProcessing,
+              !speechManager.isListening else { return }
+        typedConversation = false
+        speechManager.enterStandby()
+        state = restingState
+    }
+
     /// When leaving the app: immediately release glasses audio/mic if idle (or after 30 s of no conversation),
     /// so iOS does not keep Bluetooth audio stuck on in the background.
     func scenePhaseChanged(_ phase: ScenePhase) {
@@ -699,7 +718,11 @@ final class SessionViewModel: ObservableObject {
             if !config.listenWhenLocked && !busyWithLiveWork {
                 sleepGlassesAudio()
             } else if !busyWithLiveWork {
-                // Even with pocket mode on, auto-disable glasses audio after 30 s of no conversation
+                // Background listening on: make sure the wake word is actually
+                // armed — audio may have gone to sleep in the foreground
+                // (explicit "no"/dismiss) before the app backgrounded, and
+                // nothing else re-arms it until the app is foregrounded again.
+                armBackgroundListening()
                 scheduleAudioAutoDisable()
             }
         case .active:
@@ -1132,7 +1155,7 @@ final class SessionViewModel: ObservableObject {
             || isStylistMode
             || Self.isStyleItemQuestion(text))
             && !Self.isWardrobePlanningQuestion(text)
-        let captured = wantsPhoto ? await capturePreparedPhoto(mode: .rack, modeLabel: modeManager.activeMode.name) : nil
+        let captured = wantsPhoto ? await capturePreparedPhoto(mode: .rack, modeLabel: modeManager.activeMode.name, silent: true) : nil
         if let capId = captured?.captureId, transcript.indices.contains(userMsgIndex) {
             transcript[userMsgIndex].captureId = capId
         }
@@ -1160,8 +1183,8 @@ final class SessionViewModel: ObservableObject {
     /// Captures a photo, applies eye-level calibration + face-blurring when from the glasses,
     /// stores the side-by-side pair in `chatCaptureStore`, and returns the exact JPEG sent to Claude.
     private func capturePreparedPhoto(mode: GazeTargetMode, modeLabel: String,
-                                      preferHighRes: Bool = false, forceIPhone: Bool = false, requestedSource: FrameSourceType? = nil) async -> PreparedCapture? {
-        let raw = await captureRawPhoto(highResolution: preferHighRes, forceIPhone: forceIPhone, requestedSource: requestedSource)
+                                      preferHighRes: Bool = false, forceIPhone: Bool = false, requestedSource: FrameSourceType? = nil, silent: Bool = false) async -> PreparedCapture? {
+        let raw = await captureRawPhoto(highResolution: preferHighRes, forceIPhone: forceIPhone, requestedSource: requestedSource, silent: silent)
         guard let raw, let rawUI = UIImage(data: raw.data) else { return nil }
         guard let prepared = prepareAndRecordImage(rawUI, mode: mode, modeLabel: modeLabel, fromGlasses: raw.source == .rayBan) else { return nil }
         return PreparedCapture(data: prepared.data, image: prepared.image, captureId: prepared.captureId, source: raw.source)
@@ -1264,13 +1287,15 @@ final class SessionViewModel: ObservableObject {
         ))
     }
 
-    /// Photo for a question: iPhone viewfinder → current frame; glasses → briefly turn the camera on, take a photo, turn it off again
+    /// Photo for a question: iPhone viewfinder → current frame; glasses → silent frame from the live stream (no shutter sound)
     private func photoForQuestion() async -> Data? {
         await takePhoto()
     }
 
     private func takePhoto(requestedSource: FrameSourceType? = nil) async -> Data? {
-        guard let prepared = await capturePreparedPhoto(mode: .rack, modeLabel: modeManager.activeMode.name, requestedSource: requestedSource) else { return nil }
+        // In-conversation photo: silent frame from the live stream — no
+        // shutter sound over JARVIS's voice (see captureSilentFrame).
+        guard let prepared = await capturePreparedPhoto(mode: .rack, modeLabel: modeManager.activeMode.name, requestedSource: requestedSource, silent: true) else { return nil }
         lastPhoto = (prepared.data, Date())
         transcript.append(TranscriptMessage(role: .system, text: "Captured view", captureId: prepared.captureId))
         return prepared.data
@@ -1280,23 +1305,52 @@ final class SessionViewModel: ObservableObject {
     /// source from separate mutable connection state afterwards (it can change mid-capture).
     /// `forceIPhone` takes a one-shot close-up from the iPhone camera even when the
     /// glasses are connected (authenticity/condition "say phone").
-    private func captureRawPhoto(highResolution: Bool = false, forceIPhone: Bool = false, requestedSource: FrameSourceType? = nil) async -> (data: Data, source: FrameSourceType)? {
+    private func captureRawPhoto(highResolution: Bool = false, forceIPhone: Bool = false, requestedSource: FrameSourceType? = nil, silent: Bool = false) async -> (data: Data, source: FrameSourceType)? {
         refreshCameraSource()
         isCapturing = true
         defer { isCapturing = false }
+        // The glasses failure that the iPhone fallback must report if it
+        // cannot help either. Nil when the glasses were never tried.
+        var glassesFailureMessage: String?
         if !forceIPhone, (requestedSource ?? activeFrameSource) == .rayBan {
-            if !rayBanManager.isRunning { try? rayBanManager.start() }
-            switch await rayBanManager.capturePhotoResult(highResolution: highResolution) {
-            case .success(let data): return (data, .rayBan)
-            case .failure(let failure):
-                notice = failure.message
-                transcript.append(TranscriptMessage(role: .system, text: failure.message))
-                if !typedConversation { speak(failure.message, audioPath: nil) }
-                return nil
+            if silent {
+                // In-conversation capture: a frame from the live stream only —
+                // never the hardware photo request, so there is no shutter
+                // sound over JARVIS's voice. No fallback to a loud capture.
+                if let data = await rayBanManager.captureSilentFrame() {
+                    return (data, .rayBan)
+                }
+                // No fresh glasses frame — fall through to the iPhone camera
+                // below (a silent frame grab, never a hardware photo). The
+                // "couldn't see clearly" message is only spoken if the phone
+                // cannot help either.
+                glassesFailureMessage = "I couldn't see clearly just now, sir."
+                transcript.append(TranscriptMessage(role: .system, text: "Silent capture: no fresh glasses frame"))
+            } else {
+                // Explicit photo request: the hardware capture (shutter
+                // sound). Only here — never after a failed silent capture.
+                if !rayBanManager.isRunning { try? rayBanManager.start() }
+                switch await rayBanManager.capturePhotoResult(highResolution: highResolution) {
+                case .success(let data): return (data, .rayBan)
+                case .failure(let failure):
+                    // Glasses failed — fall through to the iPhone camera below
+                    // instead of failing outright, so JARVIS can still see
+                    // something.
+                    glassesFailureMessage = failure.message
+                    print("[Jarvis] Glasses capture failed (\(failure.message)) – falling back to the iPhone camera")
+                }
             }
         }
         guard UIApplication.shared.applicationState == .active else {
-            notice = "Open the app to use the iPhone camera, sir."
+            // No iPhone fallback while backgrounded: report the glasses
+            // failure that started this.
+            if let message = glassesFailureMessage {
+                notice = message
+                transcript.append(TranscriptMessage(role: .system, text: message))
+                if !typedConversation { speak(message, audioPath: nil) }
+            } else {
+                notice = "Open the app to use the iPhone camera, sir."
+            }
             return nil
         }
         let wasRunning = cameraManager.isRunning
@@ -1311,8 +1365,25 @@ final class SessionViewModel: ObservableObject {
         if !wasRunning { cameraManager.stop() }
         if let photo, let image = UIImage(data: photo) {
             CameraDiagnostics.shared.log("source=iPhone pixels=\(image.cgImage?.width ?? 0)x\(image.cgImage?.height ?? 0) orientation=\(image.imageOrientation.rawValue)")
+            if let message = glassesFailureMessage {
+                // The picture came from the phone, not the glasses — say so
+                // once, so the user knows the viewpoint changed.
+                notice = "Glasses camera unavailable — using the iPhone camera."
+                transcript.append(TranscriptMessage(role: .system, text: "Glasses capture failed – fell back to iPhone camera"))
+                if !typedConversation { speak("The glasses camera didn't answer, sir — I'm looking through the iPhone instead.", audioPath: nil) }
+            }
+            return (photo, .iPhone)
         }
-        return photo.map { ($0, .iPhone) }
+        // Both cameras failed: report the original glasses failure (the
+        // reason the user asked about), not the fallback's.
+        if let message = glassesFailureMessage {
+            notice = message
+            transcript.append(TranscriptMessage(role: .system, text: message))
+            if !typedConversation { speak(message, audioPath: nil) }
+            return nil
+        }
+        notice = "The iPhone camera returned no image"
+        return nil
     }
 
     /// No PC: directly to the Claude API; phone actions and photos run locally

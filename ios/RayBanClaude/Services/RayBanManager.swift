@@ -35,6 +35,9 @@ final class RayBanManager: NSObject, ObservableObject, FrameSource {
     @Published private(set) var latestImage: UIImage?
     /// Non-published latest frame for live scanners – zero SwiftUI redraws when the screen is off/backgrounded
     private(set) var latestScanImage: UIImage?
+    /// When `latestScanImage` was received – the scan path updates it on every
+    /// frame while the JPEG gate (used for `latestFrame`) is off during a live scan.
+    private var latestScanImageAt = Date.distantPast
     /// Measured DAT video/photo pixel dimensions & orientation logged on first real glasses frame
     @Published private(set) var measuredFrameGeometry: String = ""
     private var loggedVideoFrameGeometry = false
@@ -193,6 +196,10 @@ final class RayBanManager: NSObject, ObservableObject, FrameSource {
     private let cameraKeepAlive: UInt64 = 15_000_000_000      // 15 s
     /// Wait at most this long for a running stream
     private let streamReadyTimeout: TimeInterval = 15
+    /// Cold wake: no session yet, so the wait must also cover waking sleeping
+    /// glasses over Bluetooth plus the whole session start (up to 20 s in
+    /// waitUntilStarted). 15 s expired before the camera ever came up.
+    private let coldStartStreamTimeout: TimeInterval = 30
     /// Camera restart on the running session – then fall back: rebuild the session
     private let cameraRestartTimeout: TimeInterval = 8
     /// Let the exposure settle briefly after the camera starts
@@ -427,6 +434,60 @@ final class RayBanManager: NSObject, ObservableObject, FrameSource {
         return try? result.get()
     }
 
+    /// Silent in-conversation capture: returns the freshest frame from the live
+    /// video stream the AI already reads — never fires the hardware photo
+    /// capture (`stream.capturePhoto`), so the glasses play no shutter sound
+    /// and JARVIS keeps talking without interruption. The audio session is
+    /// never touched on this path.
+    ///
+    /// If the camera is asleep, it is woken through the video stream only
+    /// (same silent path — no photo request). Returns nil when no fresh,
+    /// usable frame arrives in time; callers must NOT fall back to a hardware
+    /// capture here, or the shutter sound comes back.
+    func captureSilentFrame() async -> Data? {
+        guard !captureInProgress else { return nil }
+        captureInProgress = true
+        defer { captureInProgress = false; scheduleIdleStop() }
+        if !isRunning {
+            // Wake the camera through the stream only — bringUpCamera never
+            // issues a photo request, so nothing audible happens.
+            if !isArmed { try? start() }
+            guard await bringUpCamera() else { return nil }
+        }
+        let deadline = Date().addingTimeInterval(3)
+        while Date() < deadline {
+            if let frame = freshSilentFrame() { return frame }
+            try? await Task.sleep(nanoseconds: 100_000_000)
+        }
+        return nil
+    }
+
+    /// Freshest usable stream frame, or nil. Prefers the already-encoded
+    /// stream JPEG; during a live scan the JPEG gate is off, so the latest
+    /// scanned UIImage is encoded instead. A nearly-black frame is useless
+    /// to the AI and counts as no frame.
+    /// `since:` additionally requires the frame to be newer than a moment
+    /// (the hardware photo fallback: only a frame that arrived after the
+    /// photo was requested counts). Also rejects undecodable bytes — the
+    /// stream JPEG should always decode, and a corrupt frame is useless.
+    private func freshSilentFrame(maxAge: TimeInterval = 2.0, since: Date? = nil) -> Data? {
+        let now = Date()
+        let earliest = since ?? .distantPast
+        if let frame = latestFrame, latestFrameAt >= earliest,
+           now.timeIntervalSince(latestFrameAt) <= maxAge, UIImage(data: frame) != nil,
+           !Self.isNearlyBlack(frame) {
+            lastCaptureKind = "Glasses video frame (silent)"
+            return frame
+        }
+        if latestScanImageAt >= earliest, latestScanImageAt >= now.addingTimeInterval(-maxAge),
+           let image = latestScanImage,
+           let jpeg = image.jpegData(compressionQuality: 0.85), !Self.isNearlyBlack(jpeg) {
+            lastCaptureKind = "Glasses scan frame (silent)"
+            return jpeg
+        }
+        return nil
+    }
+
     func capturePhotoResult(highResolution: Bool = false) async -> Result<Data, GlassesCaptureFailure> {
         guard !captureInProgress else { return .failure(.unknown("Another capture is in progress.")) }
         captureInProgress = true
@@ -442,8 +503,12 @@ final class RayBanManager: NSObject, ObservableObject, FrameSource {
                 cancelPendingWork()
                 teardown(status: .connecting)
             }
+            // Did the stream come up this attempt? Only a photo failure
+            // (stream up, photo lost) earns a second cycle — see below.
+            var cameraUp = false
             if hingesOpen == false { failure = .hingesClosed }
             else if await bringUpCamera() {
+                cameraUp = true
                 try? await Task.sleep(nanoseconds: exposureSettleDelay)
                 if let data = await takePhoto() {
                     if Self.isNearlyBlack(data) { failure = .blackFrame }
@@ -456,7 +521,13 @@ final class RayBanManager: NSObject, ObservableObject, FrameSource {
             } else if sessionPaused { failure = .sessionPausedByMeta }
             else if let reason = lastCaptureFailure { failure = reason }
             else if case .error(let detail) = connectionStatus { failure = .unknown(detail) }
-            CameraDiagnostics.shared.log("capture failure=\(failure) rebuilding=\(attempt == 0)")
+            CameraDiagnostics.shared.log("capture failure=\(failure) rebuilding=\(attempt == 0 && cameraUp)")
+            // A wake failure already rebuilt the session once inside
+            // bringUpCamera. A second full cycle only repeats the same long
+            // wait while the glasses are not answering — fail fast and let
+            // the caller fall back to the iPhone camera instead. A photo
+            // failure (stream was up) still gets its one full retry.
+            if !cameraUp { break }
             if attempt == 0 {
                 cancelPendingWork()
                 teardown(status: .connecting)
@@ -495,13 +566,18 @@ final class RayBanManager: NSObject, ObservableObject, FrameSource {
 
     /// Start the camera and wait for the stream. If it doesn't restart on the continuing session
     /// (Meta issue #260), the whole session is rebuilt once (with at least a 2 s pause).
+    /// A cold wake gets the longer cold-start budget: with no session yet, the
+    /// wait also covers waking sleeping glasses over Bluetooth plus the whole
+    /// session start, which the old 15 s cut off before the camera ever came
+    /// up ("the glasses camera didn't wake up"). The rebuild applies to a cold
+    /// start too — a stuck camera stream needs it just as much as a warm one.
     private func bringUpCamera() async -> Bool {
         CameraDiagnostics.shared.log("bringUpCamera armed=\(isArmed) paused=\(sessionPaused) camera=\(camera != nil)")
         let reused = sessionHadCamera && deviceSession != nil
         prepareCapture()
         idleStopTask?.cancel() // don't switch off during startup
-        if await waitForStreaming(timeout: reused ? cameraRestartTimeout : streamReadyTimeout) { return true }
-        guard reused, isArmed, !isRunning, !sessionPaused else { return false }
+        if await waitForStreaming(timeout: reused ? cameraRestartTimeout : coldStartStreamTimeout) { return true }
+        guard isArmed, !isRunning, !sessionPaused else { return false }
         print("[Glasses] Camera does not restart on the running session – rebuilding session")
         startTask?.cancel()
         startTask = nil
@@ -558,9 +634,14 @@ final class RayBanManager: NSObject, ObservableObject, FrameSource {
             lastCaptureKind = "Glasses photograph"
             return photo
         }
-        if camera?.stream === stream, isRunning, latestFrameAt >= requestedAt,
-           Date().timeIntervalSince(latestFrameAt) <= 2,
-           let frame = latestFrame, UIImage(data: frame) != nil, !Self.isNearlyBlack(frame) {
+        // A timed-out SDK photo can still be rescued from a fresh video frame.
+        // During a live scan the frames land in latestScanImage, not
+        // latestFrame — the old check looked at latestFrame only, so a Thrift
+        // scan whose photo timed out had no fallback even while frames were
+        // arriving. `since:` keeps the old rule: the frame must be newer than
+        // the photo request.
+        if camera?.stream === stream, isRunning,
+           let frame = freshSilentFrame(maxAge: 2.0, since: requestedAt) {
             lastCaptureKind = "Glasses video-frame fallback"
             // A timed-out SDK photo can still arrive. Retire its camera before another request.
             stopCamera(status: .standby)
@@ -794,6 +875,7 @@ final class RayBanManager: NSObject, ObservableObject, FrameSource {
                     self.onVideoSampleBuffer?(frame.sampleBuffer)
                 }
                 self.latestScanImage = image
+                self.latestScanImageAt = receivedAt
                 if !self.loggedVideoFrameGeometry {
                     self.loggedVideoFrameGeometry = true
                     let pxW = image.cgImage?.width ?? Int(image.size.width)

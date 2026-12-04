@@ -47,8 +47,11 @@ struct ClaudeConfig: Codable, Equatable {
     var webSearchEnabled: Bool = true
     /// Memory: Claude remembers what you tell it about yourself (stored only on this iPhone)
     var memoryEnabled: Bool = true
-    /// Pocket mode: keep background wake-word listening when the iPhone is locked (off by default so audio sleeps after 30 s idle)
-    var listenWhenLocked: Bool = false
+    /// Background listening: keep wake-word listening when the app is in the
+    /// background or the iPhone is locked. On by default — the wake word only
+    /// works while the app is running (iOS cannot listen when the app is
+    /// force-closed; see the one-time migration in `load()`).
+    var listenWhenLocked: Bool = true
     /// Don't auto-lock the display while the app is open (uses more battery)
     var keepScreenOn: Bool = false
     /// Glasses gestures: double tap = listen, capture button = "What do you see?" (keeps the session open).
@@ -137,6 +140,8 @@ struct ClaudeConfig: Codable, Equatable {
     // MARK: - Saving / Loading
 
     private static let storageKey = "RayBanClaudeConfig"
+    /// Set once the v2.13.0 background-listening migration has run (see `load()`).
+    private static let backgroundListeningMigrationKey = "RayBanClaudeBackgroundListeningMigratedV1"
 
     func save() {
         if let data = try? JSONEncoder().encode(self) {
@@ -164,6 +169,18 @@ struct ClaudeConfig: Codable, Equatable {
         // keep that for people who update (the key only lives in the Keychain, hence here).
         if !hasStoredVoiceEngine && !config.elevenLabsAPIKey.isEmpty {
             config.voiceEngine = .elevenLabs
+        }
+        // One-time migration (v2.13.0): background listening used to default
+        // off, so existing installs stored `listenWhenLocked: false` and the
+        // wake word only worked with the app open. The user chose background
+        // listening, so turn it on once for existing installs. The Settings
+        // toggle still works — turning it off afterwards is respected, the
+        // migration never runs again. Placed after the Keychain reads so
+        // `save()` cannot overwrite stored tokens with empty values.
+        if !UserDefaults.standard.bool(forKey: Self.backgroundListeningMigrationKey) {
+            config.listenWhenLocked = true
+            UserDefaults.standard.set(true, forKey: Self.backgroundListeningMigrationKey)
+            config.save()
         }
         return config
     }

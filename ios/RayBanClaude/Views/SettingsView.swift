@@ -469,7 +469,7 @@ struct SettingsView: View {
             HUDLabel("Jarvis")
         } footer: {
             Text((viewModel.config.wakeWordEnabled
-                  ? "With the wake word the app listens hands-free – like Meta AI, even with the iPhone locked in your pocket (the orange microphone dot then appears at the top right). Say \"Hey Jarvis\" and then your question. Recognition runs only on the iPhone. "
+                  ? "With the wake word the app listens hands-free – like Meta AI, even with the iPhone locked in your pocket (the orange microphone dot then appears at the top right). Say \"Hey Jarvis\" and then your question. Recognition runs only on the iPhone. If the app is force-closed (swiped away), listening stops until you open the app again. "
                   : "")
                  + viewModel.config.voiceQuality.footer)
         }
