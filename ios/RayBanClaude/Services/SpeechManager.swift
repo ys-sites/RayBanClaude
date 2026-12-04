@@ -106,10 +106,12 @@ final class AudioDataPlayer: NSObject, AVAudioPlayerDelegate {
 
 // MARK: - Speech input and output
 
-/// Listening mode: standby (waits for “Hey Claude”/“Claudi”) or command (records the sentence).
+/// Listening mode: standby (waits for “Hey Jarvis”), command (records the sentence),
+/// or bargeIn (monitors while Jarvis speaks so the user can cut in naturally like a human conversation).
 enum ListenMode: Equatable {
     case standby
     case command
+    case bargeIn
 }
 
 @MainActor
@@ -130,9 +132,25 @@ final class SpeechManager: NSObject, ObservableObject {
     var onVoiceNote: ((String) -> Void)?
     /// Command listening ended without a command (error, timeout, nothing said)
     var onListeningStopped: ((String?) -> Void)?
+    /// User cut in while Jarvis was speaking – playback stopped immediately and listening continues seamlessly
+    var onBargeIn: ((String) -> Void)?
 
     /// Wake word active? Then it returns to standby after every command.
     var wakeWordEnabled = false
+    /// Allow cutting Jarvis off mid-sentence so he pauses immediately and listens like a human butler
+    var bargeInEnabled = true
+    /// Timestamp of ambient speech heard in standby without a wake word (prevents interrupting human chats)
+    private var lastAmbientSpeechAt: Date = .distantPast
+    /// Normalized words Jarvis is currently saying (echo guard so Jarvis never interrupts himself)
+    private var currentlySpokenWords: Set<String> = []
+    private static let bargeInKeywords: Set<String> = [
+        "stop", "wait", "hold", "quiet", "pause", "no", "actually", "jarvis", "claude", "excuse", "never", "cancel", "shut", "shh", "hang", "sorry", "nope",
+    ]
+
+    /// True if someone nearby was just talking (without addressing Jarvis) – holds unprompted remarks
+    var isHumanConversationActive: Bool {
+        Date().timeIntervalSince(lastAmbientSpeechAt) < 4.5
+    }
 
     private var speechRecognizer: SFSpeechRecognizer?
     private var recognitionRequest: SFSpeechAudioBufferRecognitionRequest?
@@ -240,7 +258,7 @@ final class SpeechManager: NSObject, ObservableObject {
 
     /// - Parameter noSpeechTimeout: If no word comes within this time, listening ends (e.g. after an answer).
     func startListening(mode: ListenMode = .command, noSpeechTimeout: TimeInterval? = nil) throws {
-        if isSpeaking { stopSpeaking() }
+        if mode != .bargeIn && isSpeaking { stopSpeaking() }
         stopListening()
 
         guard let recognizer = speechRecognizer, recognizer.isAvailable else {
@@ -273,7 +291,7 @@ final class SpeechManager: NSObject, ObservableObject {
                     self.enterStandby()
                 }
             }
-        } else if let noSpeechTimeout {
+        } else if mode == .command, let noSpeechTimeout {
             startNoSpeechTimer(noSpeechTimeout, session: session)
         }
 
@@ -350,7 +368,7 @@ final class SpeechManager: NSObject, ObservableObject {
         switch mode {
         case .standby: enterStandby()
         case .command: handleRecognitionEnd()
-        case nil: break
+        case .bargeIn, nil: break
         }
     }
 
@@ -359,7 +377,13 @@ final class SpeechManager: NSObject, ObservableObject {
         case .standby:
             standbyRetries = 0
             // Nothing is shown in standby – only listening for the wake word
-            guard let command = WakeWord.command(in: text) else { return }
+            guard let command = WakeWord.command(in: text) else {
+                // Non-wake-word speech detected → user is likely talking to someone; hold unprompted remarks
+                if text.split(whereSeparator: \.isWhitespace).count >= 2 {
+                    lastAmbientSpeechAt = Date()
+                }
+                return
+            }
             listenMode = .command
             viaWakeWord = true
             standbyRefreshTimer?.invalidate()
@@ -371,6 +395,30 @@ final class SpeechManager: NSObject, ObservableObject {
                 startNoSpeechTimer(wakeCommandTimeout, session: generation)
             } else {
                 resetSilenceTimer()
+            }
+        case .bargeIn:
+            // User spoke while Jarvis was talking: filter out Jarvis's own echo, then interrupt immediately
+            let heardWords = text.lowercased()
+                .split(whereSeparator: { !$0.isLetter && !$0.isNumber })
+                .map(String.init)
+            guard !heardWords.isEmpty else { return }
+            let hasWake = WakeWord.match(in: text) != nil
+            let hasInterruptCue = heardWords.contains { Self.bargeInKeywords.contains($0) }
+            let novelWords = heardWords.filter { !currentlySpokenWords.contains($0) && $0.count >= 2 }
+            guard hasWake || hasInterruptCue || novelWords.count >= 2 else { return }
+
+            // Stop Jarvis immediately, keep mic open, and preserve every word the user just spoke!
+            haltPlaybackOnly()
+            listenMode = .command
+            viaWakeWord = hasWake
+            let command = hasWake ? (WakeWord.command(in: text) ?? "") : text
+            transcribedText = command
+            onBargeIn?(command)
+            if command.isEmpty {
+                startNoSpeechTimer(wakeCommandTimeout, session: generation)
+            } else {
+                resetSilenceTimer()
+                if isFinal { handlePause() }
             }
         case .command:
             noSpeechTimer?.invalidate()
@@ -388,6 +436,10 @@ final class SpeechManager: NSObject, ObservableObject {
     private func handleRecognitionEnd() {
         if listenMode == .standby {
             scheduleStandbyRestart()
+            return
+        }
+        if listenMode == .bargeIn {
+            stopListening()
             return
         }
         let heard = transcribedText
@@ -447,7 +499,9 @@ final class SpeechManager: NSObject, ObservableObject {
         stopSpeaking()
         let spoken = SpeechTextFormatter.formatForEar(text, languageCode: languageCode)
         guard !spoken.isEmpty else { return }
+        currentlySpokenWords = Set(spoken.lowercased().split(whereSeparator: { !$0.isLetter && !$0.isNumber }).map(String.init))
         isSpeaking = true
+        startBargeInIfSupported()
         let generation = speechGeneration
         if let persona = personaVoice, KokoroSpeech.supports(languageCode: languageCode), KokoroSpeech.shared.isDownloaded {
             speakWithKokoro(spoken, generation: generation, voice: persona)
@@ -550,14 +604,32 @@ final class SpeechManager: NSObject, ObservableObject {
         }
     }
 
-    func stopSpeaking() {
+    /// Starts on-device barge-in listening while Jarvis speaks (only when audio stays in duplex `.voiceChat` with AEC).
+    private func startBargeInIfSupported() {
+        guard bargeInEnabled else { return }
+        let audio = AudioSessionManager.shared
+        // Experimental A2DP-while-speaking tears down the mic during playback; skip barge-in only in that mode
+        if audio.quality == .highQualityWhileSpeaking && !audio.whileSpeakingDisabled && !audio.glassesSessionOpen {
+            return
+        }
+        try? startListening(mode: .bargeIn)
+    }
+
+    /// Stops audio output immediately during barge-in WITHOUT closing the active microphone recognition session.
+    private func haltPlaybackOnly() {
         speechGeneration += 1
         appleDirectSpeaking = false
+        currentlySpokenWords = []
         AudioDataPlayer.shared.stop()
         if appleSynthesizer.isSpeaking { appleSynthesizer.stopSpeaking(at: .immediate) }
         if appleBufferSynthesizer.isSpeaking { appleBufferSynthesizer.stopSpeaking(at: .immediate) }
         isSpeaking = false
         AudioSessionManager.shared.endPlayback()
+    }
+
+    func stopSpeaking() {
+        if listenMode == .bargeIn { stopListening() }
+        haltPlaybackOnly()
     }
 
     private func isCurrent(_ generation: Int) -> Bool {
@@ -566,6 +638,8 @@ final class SpeechManager: NSObject, ObservableObject {
 
     private func finishSpeaking() {
         guard isSpeaking else { return }
+        if listenMode == .bargeIn { stopListening() }
+        currentlySpokenWords = []
         isSpeaking = false
         AudioSessionManager.shared.endPlayback()
         onSpeechFinished?()

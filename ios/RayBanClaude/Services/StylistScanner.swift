@@ -904,6 +904,9 @@ final class StylistScanner: ObservableObject {
     var marketplace: () -> PriceMarketplace = { .ebayCA }
     var calendarHint: () -> String? = { nil }
     var closetItems: () -> [ClosetItem] = { [] }
+    var isClosetGap: (String, String) -> Bool = { _, _ in false }
+    var isOnline: () -> Bool = { true }
+    var onOfflineFrame: ((UIImage, String) -> Void)?
     var isRiskyBrand: (String) -> Bool = { _ in false }
     var hasRealPriceSources: () -> Bool = { false }
     var apiKey: () -> String = { "" }
@@ -1271,6 +1274,14 @@ final class StylistScanner: ObservableObject {
                 return
             }
 
+            // Offline / weak signal in store basements: queue for pricing once back online
+            if !self.isOnline() {
+                self.inFlight -= 1
+                let summary = (ocrHits.filter { !$0.isSkip }.map(\.name) + [ocrTag.briefSummary]).filter { !$0.isEmpty }.joined(separator: ", ")
+                self.onOfflineFrame?(image, summary)
+                return
+            }
+
             self.lastActivityAt = Date()
             self.scanCount += 1
             self.onFrameSent?()
@@ -1343,6 +1354,10 @@ final class StylistScanner: ObservableObject {
             // Vintage Made-in-USA/Canada/Italy/Japan/England tag boost (free on-device OCR)
             if let freshTag, freshTag.isVintageOrigin, item.score > 0.25 {
                 item.score = min(1.0, item.score + freshTag.vintageScoreBoost)
+            }
+            // Closet-gap boost from "What's missing from my closet?"
+            if item.score > 0.3, isClosetGap(item.item, item.category) {
+                item.score = min(1.0, item.score + 0.08)
             }
             // Boost the best non-skip candidate when the frame visually matches the user's liked/bought library
             var itemLiked: LikedMatch?

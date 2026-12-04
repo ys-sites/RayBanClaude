@@ -92,8 +92,22 @@ final class SessionViewModel: ObservableObject {
     let usageTracker = UsageTracker()
     /// On-device "Guide me, Jarvis" visual + head-direction guidance (zero API calls)
     let guideController = GuideMeController()
+    /// Unified single source of truth for all items (seen → flagged → shortlisted → basket → bought → closet)
+    let unifiedStore = UnifiedItemStore()
+    /// Store trips, basket, fitting room try-ons, Montreal My Stores notes & closet gaps
+    let tripStore = TripStore()
+    /// Offline / weak-signal basement scan queue (NWPathMonitor)
+    let offlineQueue = OfflineScanQueue()
+    /// Priority remark queue: 1 grab-it > 2 walked-past > 3 vibe > 4 info
+    private var remarkQueue = RemarkPriorityQueue()
     /// Resolves "the other one", "further left", "the green one" against the last scan list
     private var viewResolver = CurrentViewResolver()
+    /// Last spoken assistant line (for "repeat that" and UI display)
+    @Published private(set) var lastSpokenText = ""
+    /// Last item discussed/flagged in unifiedStore (for "add to basket", "put it back", "tell me more", "should I buy it?")
+    @Published private(set) var currentFocusItemId: UUID?
+    /// Waiting for user yes/no to move bought items from an ended trip into My Closet
+    private var pendingClosetMoveTripId: UUID?
     private let feedbackClient = StyleFeedbackClient()
     private let quickScanClient = ThriftScanClient()
     private let closetTagger = ClosetTaggerClient()
@@ -141,8 +155,9 @@ final class SessionViewModel: ObservableObject {
     private let ackTimeout: UInt64 = 10_000_000_000
     /// Without a reply from Claude, "Thinking" ends after this time
     private let replyTimeout: UInt64 = 180_000_000_000
-    /// After a reply, wait this long for a follow-up, then go back to the wake word
+    /// After a reply, wait this long for a follow-up (8 s normally, 15 s during an active store trip)
     private let followUpTimeout: TimeInterval = 8
+    private let tripFollowUpTimeout: TimeInterval = 15
     /// After the double tap, wait this long for the question (as after "Hey Claude")
     private let gestureListenTimeout: TimeInterval = 7
     /// Glasses errors this soon after an audio switch count as caused by the experimental voice quality
@@ -161,6 +176,7 @@ final class SessionViewModel: ObservableObject {
         setupThrift()
         setupStylist()
         setupGuideController()
+        setupButlerSystems()
         priceStore.onLookupRecorded = { [weak self] fromCache in
             self?.usageTracker.recordPriceLookup(fromCache: fromCache)
         }
@@ -383,6 +399,14 @@ final class SessionViewModel: ObservableObject {
             UIImpactFeedbackGenerator(style: .medium).impactOccurred()
             self?.state = .listening
         }
+        // Real-time barge-in: user cut Jarvis off mid-sentence – pause immediately & listen seamlessly
+        speechManager.onBargeIn = { [weak self] _ in
+            guard let self else { return }
+            UIImpactFeedbackGenerator(style: .light).impactOccurred()
+            self.restAfterSpeech = false
+            self.announcedScanHit = false
+            self.state = .listening
+        }
         speechManager.onSpeechFinished = { [weak self] in
             guard let self, self.state == .speaking else { return }
             let afterFind = self.announcedScanHit
@@ -399,9 +423,9 @@ final class SessionViewModel: ObservableObject {
             }
             // canTalk instead of isConnected – otherwise there was never a follow-up without a PC (direct)
             if self.config.autoListen && self.canTalk {
-                // Wait briefly for a follow-up – with the wake word, return to standby afterwards
-                // (after a scan find always briefly, so "good call" works without "Hey Claude")
-                let timeout = self.config.wakeWordEnabled || afterFind ? self.followUpTimeout : nil
+                // Follow-up window: 15 s during a store trip, 8 s normally (no wake word needed)
+                let window = self.tripStore.activeTrip != nil ? self.tripFollowUpTimeout : self.followUpTimeout
+                let timeout = self.config.wakeWordEnabled || afterFind ? window : nil
                 if AudioSessionManager.shared.needsSettleDelay {
                     // Experimental voice quality just switched back to the glasses mic – give the route a moment
                     DispatchQueue.main.asyncAfter(deadline: .now() + 0.8) { [weak self] in
@@ -700,6 +724,22 @@ final class SessionViewModel: ObservableObject {
             goIdle()
             return
         }
+        // Pending "Shall I add these bought items to your closet, sir?" confirmation
+        if let tripId = pendingClosetMoveTripId, let yes = Self.interpretYesNo(text) {
+            pendingClosetMoveTripId = nil
+            transcript.append(TranscriptMessage(role: .user, text: text))
+            if yes {
+                let moved = unifiedStore.moveBoughtToCloset(tripId: tripId)
+                for item in unifiedStore.closet.prefix(moved) {
+                    closetStore.merge([ClosetItem(name: item.title, category: ClosetItem.Category(rawValue: item.category) ?? .top,
+                                                  colors: item.colors, material: item.material, formality: item.formality)])
+                }
+                announce(stylistStore.settings.polite("Done — added \(moved) to your closet"))
+            } else {
+                announce(stylistStore.settings.polite("Very well, I'll leave them in your finds"))
+            }
+            return
+        }
         if interviewStep != nil {
             await handleInterviewAnswer(text)
             return
@@ -717,6 +757,10 @@ final class SessionViewModel: ObservableObject {
                 announce(stylistStore.settings.polite("Splendid"))
                 return
             }
+        }
+        // Upgrade 9: Butler voice commands (trips, basket, recall, compare, fitting room, home outfit, cost, condition)
+        if let butlerCmd = ButlerCommand.parse(text), await handleButlerCommand(butlerCmd, text: text) {
+            return
         }
         if let command = StylistCommand.parse(text, inStylistMode: isStylistMode),
            await handleStylistCommand(command, text: text) {
@@ -986,6 +1030,9 @@ final class SessionViewModel: ObservableObject {
     }
 
     private func speak(_ text: String, audioPath: String?, audioData: Data? = nil) {
+        if !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+            lastSpokenText = text
+        }
         speechManager.stopListening()
         state = .speaking
         if let audioData {
@@ -1175,6 +1222,8 @@ final class SessionViewModel: ObservableObject {
         scanner.mayScanNow = { [weak self] in
             guard let self else { return false }
             return !self.isProcessing && !self.speechManager.isSpeaking
+                && !self.speechManager.isHumanConversationActive
+                && !self.tripStore.fittingRoomActive
                 && (self.state == .standby || self.state == .idle)
         }
         scanner.settings = { [weak self] in self?.thriftStore.settings ?? ThriftSettings() }
@@ -1341,6 +1390,16 @@ final class SessionViewModel: ObservableObject {
                 likedStore.add(brand: hit.result.brand, item: hit.result.item, color: "",
                                action: .goodCall, photo: hit.photo)
             }
+            let rated = unifiedStore.upsert(UnifiedItem(
+                tripId: tripStore.activeTrip?.id,
+                storeName: tripStore.activeTrip?.storeName ?? "",
+                brand: hit.result.brand, itemType: hit.result.item,
+                tagPrice: hit.result.tagPrice, priceEvidence: hit.evidence, resaleText: hit.result.resale,
+                verdict: verdict.label, verdictReason: hit.verdictReason ?? "",
+                status: verdict == .good ? .flagged : .putBack,
+                liked: verdict == .good, rejected: verdict == .bad
+            ), photo: hit.photo)
+            currentFocusItemId = rated.id
             Chime.shared.playSaved()
             announce(verdict == .good ? "Saved as a good call." : "Saved as a bad call.")
             return
@@ -1370,6 +1429,15 @@ final class SessionViewModel: ObservableObject {
                             listingDraft: draft)
         likedStore.add(brand: recent?.result.brand ?? "", item: recent?.result.item ?? "", color: "",
                        action: isBought ? .bought : .saved, photo: photo)
+        let savedItem = unifiedStore.upsert(UnifiedItem(
+            tripId: tripStore.activeTrip?.id,
+            storeName: tripStore.activeTrip?.storeName ?? "",
+            brand: recent?.result.brand ?? "", itemType: recent?.result.item ?? "",
+            tagPrice: recent?.result.tagPrice, priceEvidence: recent?.evidence, resaleText: recent?.result.resale ?? "",
+            verdictReason: recent?.verdictReason ?? "",
+            status: isBought ? .bought : .shortlisted, liked: true, listingDraft: draft
+        ), photo: photo)
+        currentFocusItemId = savedItem.id
         Chime.shared.playSaved()
         announce(isBought ? "Saved to your bought items with a listing draft, sir." : "Saved, sir.")
     }
@@ -1521,6 +1589,8 @@ final class SessionViewModel: ObservableObject {
         scanner.maySpeakNow = { [weak self] in
             guard let self else { return false }
             return self.interviewStep == nil && !self.isProcessing && !self.speechManager.isSpeaking
+                && !self.speechManager.isHumanConversationActive
+                && !self.tripStore.fittingRoomActive
                 && (self.state == .standby || self.state == .idle)
         }
         scanner.settings = { [weak self] in self?.stylistStore.settings ?? StylistSettings() }
@@ -1529,6 +1599,15 @@ final class SessionViewModel: ObservableObject {
         scanner.marketplace = { [weak self] in self?.priceStore.settings.marketplace ?? .ebayCA }
         scanner.calendarHint = { [weak self] in self?.calendarProvider.scanHint() }
         scanner.closetItems = { [weak self] in self?.closetStore.items ?? [] }
+        scanner.isClosetGap = { [weak self] item, cat in self?.tripStore.matchesClosetGap(item: item, category: cat) ?? false }
+        scanner.isOnline = { [weak self] in self?.offlineQueue.isOnline ?? true }
+        scanner.onOfflineFrame = { [weak self] image, summary in
+            guard let self else { return }
+            if let noticeLine = self.offlineQueue.enqueue(image: image, ocrSummary: summary) {
+                self.transcript.append(TranscriptMessage(role: .system, text: "📡 \(noticeLine)"))
+                self.announce(noticeLine, note: false)
+            }
+        }
         scanner.isRiskyBrand = { [weak self] brand in self?.authenticityStore.isRiskyBrand(brand) ?? false }
         scanner.hasRealPriceSources = { [weak self] in self?.priceStore.settings.hasAnyPriceSource ?? false }
         scanner.apiKey = { [weak self] in self?.config.anthropicAPIKey ?? "" }
@@ -1692,11 +1771,48 @@ final class SessionViewModel: ObservableObject {
         announce(reason == .idleTimeout ? "Camera resting after a minute idle, sir." : "Stylist off.", note: false)
     }
 
-    /// Unprompted remark from the scan: chime, then one or two sentences in the persona's voice
+    /// Unprompted remark from the scan: logs into UnifiedItemStore, respects priority queue & human chats.
     private func speakStylistRemark(_ remark: StylistScanner.Remark) {
+        if let seen = stylistScanner.lastAnnounced {
+            let record = unifiedStore.upsert(UnifiedItem(
+                tripId: tripStore.activeTrip?.id,
+                storeName: tripStore.activeTrip?.storeName ?? "",
+                brand: seen.item.brand,
+                itemType: seen.item.item,
+                colors: seen.item.color.isEmpty ? [] : [seen.item.color],
+                material: seen.item.quality,
+                size: seen.item.size.isEmpty ? (seen.tagInsights?.detectedSize ?? "") : seen.item.size,
+                category: seen.item.closetCategory.rawValue,
+                formality: seen.item.formality,
+                conditionNotes: seen.item.warning,
+                conditionGrade: seen.item.quickGrade == "unknown" ? "" : seen.item.quickGrade,
+                tagPrice: seen.item.tagPrice,
+                priceEvidence: seen.evidence,
+                resaleText: seen.item.resale,
+                verdict: seen.verdictCall?.rawValue ?? "",
+                verdictReason: seen.verdictReason ?? "",
+                location: seen.item.location,
+                seenYaw: seen.seenYaw,
+                status: .flagged
+            ), photo: seen.photo)
+            currentFocusItemId = record.id
+        }
+
+        let priority: RemarkPriorityQueue.Priority
+        if remark.transcript.contains("Passed:") { priority = .walkedPast }
+        else if remark.transcript.contains("Vibe pick:") { priority = .vibe }
+        else { priority = .grabIt }
+        remarkQueue.enqueue(priority: priority, spoken: remark.text, transcript: remark.transcript)
+
         guard stylistScanner.isScanning, !isProcessing, !speechManager.isSpeaking,
+              !speechManager.isHumanConversationActive,
               state == .standby || state == .idle else { return }
-        transcript.append(TranscriptMessage(role: .system, text: remark.transcript))
+        drainRemarkQueue()
+    }
+
+    private func drainRemarkQueue() {
+        guard let next = remarkQueue.popReady(addressPrefix: stylistStore.settings.addressPrefix) else { return }
+        transcript.append(TranscriptMessage(role: .system, text: next.transcript))
         UINotificationFeedbackGenerator().notificationOccurred(.success)
         speechManager.stopListening()
         state = .speaking
@@ -1705,8 +1821,8 @@ final class SessionViewModel: ObservableObject {
             try? await Task.sleep(nanoseconds: findChimeLead)
             guard let self, self.state == .speaking, !self.speechManager.isSpeaking else { return }
             self.restAfterSpeech = false
-            self.announcedScanHit = true // brief follow-up listening: "save it" without "Hey Claude"
-            self.speak(remark.text, audioPath: nil)
+            self.announcedScanHit = true
+            self.speak(next.spoken, audioPath: nil)
         }
     }
 
@@ -1808,6 +1924,15 @@ final class SessionViewModel: ObservableObject {
         }
         likedStore.add(brand: brand, item: itemName, color: color,
                        action: bought ? .bought : .saved, photo: photo)
+        let focusItem = unifiedStore.upsert(UnifiedItem(
+            tripId: tripStore.activeTrip?.id,
+            storeName: tripStore.activeTrip?.storeName ?? "",
+            brand: brand, itemType: itemName, colors: color.isEmpty ? [] : [color],
+            tagPrice: item?.tagPrice, priceEvidence: evidence, resaleText: resale,
+            verdictReason: reason ?? "", location: location,
+            status: bought ? .bought : .shortlisted, liked: true
+        ), photo: photo)
+        currentFocusItemId = focusItem.id
         Chime.shared.playSaved()
         transcript.append(TranscriptMessage(role: .system,
             text: bought ? "🛍 Bought: \(entry.title)" : "🛍 Shortlist: \(entry.title)"))
@@ -1996,7 +2121,7 @@ final class SessionViewModel: ObservableObject {
         } else {
             bestData = frame1 ?? frame2
         }
-        guard let bestData else {
+        guard bestData != nil else {
             announce("I couldn't get a clear fresh frame, sir.")
             return
         }
@@ -2006,6 +2131,328 @@ final class SessionViewModel: ObservableObject {
             text: "Rescan this view closely. Give a concise fuller read of the main items in view: fabric, condition, visible size (compared to my sizes), and honest labeled price.",
             image: bestData
         )
+    }
+
+    // MARK: Upgrade 9 — Unified Data Migration, Trips, Basket, Fitting Room, Home Butler & Offline Drain
+
+    private func setupButlerSystems() {
+        unifiedStore.migrateLegacyIfNeeded(thrift: thriftStore, stylist: stylistStore, liked: likedStore, closet: closetStore)
+        unifiedStore.runWeeklyAutoBackupIfDue(trips: tripStore.trips, stores: tripStore.stores, profile: styleStore.profile)
+        offlineQueue.onBackOnline = { [weak self] pending in
+            guard let self, !pending.isEmpty else { return }
+            self.transcript.append(TranscriptMessage(role: .system, text: "📡 Back online — processing \(pending.count) queued item(s)"))
+            Task { await self.processOfflineQueue(pending) }
+        }
+    }
+
+    private func processOfflineQueue(_ pending: [OfflineScanQueue.PendingItem]) async {
+        guard config.hasDirectKey else { return }
+        let prompt = thriftStore.settings.scanPrompt(marketplace: priceStore.settings.marketplace)
+        var foundCount = 0
+        for item in pending.prefix(4) {
+            if let (res, usage) = try? await quickScanClient.scan(image: item.image, systemPrompt: prompt,
+                                                                  apiKey: config.anthropicAPIKey,
+                                                                  visualHints: item.ocrSummary.isEmpty ? nil : item.ocrSummary) {
+                usageTracker.recordClaude(usage, model: ThriftScanClient.model, isScan: true)
+                if let res, res.hit {
+                    foundCount += 1
+                    _ = unifiedStore.upsert(UnifiedItem(
+                        tripId: tripStore.activeTrip?.id, storeName: tripStore.activeTrip?.storeName ?? "",
+                        brand: res.brand, itemType: res.item, conditionNotes: res.conditionWarning,
+                        tagPrice: res.tagPrice, resaleText: res.resale, status: .flagged
+                    ), photo: item.image)
+                }
+            }
+        }
+        if foundCount > 0 {
+            announce("Back online, sir. I checked your queued pieces and flagged \(foundCount) worth a look.")
+        }
+    }
+
+    private func handleButlerCommand(_ cmd: ButlerCommand, text: String) async -> Bool {
+        let settings = stylistStore.settings
+        switch cmd {
+        case .startTrip(let store):
+            transcript.append(TranscriptMessage(role: .user, text: text))
+            let (_, note) = tripStore.startTrip(storeName: store)
+            if let note, !note.isEmpty {
+                announce("Right away, sir. Trip started at \(store). Your note here: \(note).")
+            } else {
+                announce("Right away, sir. Trip started at \(store).")
+            }
+            return true
+
+        case .endTrip:
+            transcript.append(TranscriptMessage(role: .user, text: text))
+            guard let ended = tripStore.endActiveTrip() else {
+                announce("There's no active trip right now, sir.")
+                return true
+            }
+            let tripItems = unifiedStore.items(inTrip: ended.id)
+            let bought = tripItems.filter { $0.status == .bought || $0.status == .inBasket }
+            let putBack = tripItems.filter { $0.status == .putBack }
+            let spent = bought.compactMap(\.tagPrice).reduce(0, +)
+            let worth = bought.map(\.estimatedValue).reduce(0, +)
+            var summary = "Trip at \(ended.storeName) complete, sir. You logged \(tripItems.count) items, kept \(bought.count), and put \(putBack.count) back."
+            if spent > 0 || worth > 0 {
+                summary += " Tagged total CA$\(Int(spent.rounded())) against an estimated value of CA$\(Int(worth.rounded()))."
+            }
+            if !bought.isEmpty {
+                pendingClosetMoveTripId = ended.id
+                summary += " Shall I add these \(bought.count) to your closet, sir?"
+                restAfterSpeech = false
+                transcript.append(TranscriptMessage(role: .assistant, text: summary))
+                speak(summary, audioPath: nil)
+            } else {
+                announce(summary)
+            }
+            return true
+
+        case .addToBasket:
+            transcript.append(TranscriptMessage(role: .user, text: text))
+            if tripStore.activeTrip == nil { _ = tripStore.startTrip(storeName: "Current trip") }
+            guard let item = resolveCurrentUnifiedItem() else {
+                announce("I don't have a recent item to add to your basket yet, sir.")
+                return true
+            }
+            unifiedStore.setStatus(id: item.id, status: .inBasket)
+            Chime.shared.playSaved()
+            let basket = unifiedStore.basket(inTrip: tripStore.activeTrip?.id)
+            let tagSum = basket.compactMap(\.tagPrice).reduce(0, +)
+            var reply = "Added the \(item.title) to your basket, sir."
+            if let trip = tripStore.activeTrip, trip.budget > 0, tagSum > 0 {
+                reply += " That brings you to \(Int(tagSum.rounded())) of your \(Int(trip.budget.rounded()))."
+                if tagSum > trip.budget && !trip.warnedOverBudget {
+                    tripStore.markBudgetWarned()
+                    reply += " Just a note, you're over budget now."
+                }
+            }
+            announce(reply)
+            return true
+
+        case .putBack(let reason):
+            transcript.append(TranscriptMessage(role: .user, text: text))
+            guard let item = resolveCurrentUnifiedItem() else {
+                announce("Understood, sir.")
+                return true
+            }
+            unifiedStore.setStatus(id: item.id, status: .putBack, comment: reason)
+            announce("Understood, sir. Marked the \(item.title) as put back.")
+            return true
+
+        case .readBasket:
+            transcript.append(TranscriptMessage(role: .user, text: text))
+            let basket = unifiedStore.basket(inTrip: tripStore.activeTrip?.id)
+            guard !basket.isEmpty else {
+                announce("Your basket is empty so far, sir.")
+                return true
+            }
+            let names = basket.prefix(4).map(\.title).joined(separator: ", ")
+            let extra = basket.count > 4 ? " and \(basket.count - 4) more" : ""
+            announce("You have \(basket.count) in your basket, sir: \(names)\(extra).")
+            return true
+
+        case .howMuchSoFar:
+            transcript.append(TranscriptMessage(role: .user, text: text))
+            let basket = unifiedStore.basket(inTrip: tripStore.activeTrip?.id)
+            let total = basket.compactMap(\.tagPrice).reduce(0, +)
+            if total <= 0 {
+                announce("I haven't read price tags on your basket items yet, sir.")
+            } else if let b = tripStore.activeTrip?.budget, b > 0 {
+                announce("About $\(Int(total.rounded())) so far out of your $\(Int(b.rounded())) budget, sir.")
+            } else {
+                announce("About $\(Int(total.rounded())) in readable tags across \(basket.count) items, sir.")
+            }
+            return true
+
+        case .whatsItWorth:
+            transcript.append(TranscriptMessage(role: .user, text: text))
+            let basket = unifiedStore.basket(inTrip: tripStore.activeTrip?.id)
+            let worth = basket.map(\.estimatedValue).reduce(0, +)
+            if worth <= 0 {
+                announce("I don't have value estimates for your basket items yet, sir.")
+            } else {
+                announce("Your basket is worth roughly $\(Int(worth.rounded())), sir.")
+            }
+            return true
+
+        case .setBudget(let amount):
+            transcript.append(TranscriptMessage(role: .user, text: text))
+            tripStore.setBudget(amount)
+            announce("Right away, sir. Trip budget set to $\(Int(amount.rounded())).")
+            return true
+
+        case .storeNote(let note):
+            transcript.append(TranscriptMessage(role: .user, text: text))
+            let store = tripStore.activeTrip?.storeName ?? "Current store"
+            tripStore.upsertStoreNote(storeName: store, note: note)
+            announce("Noted for \(store), sir.")
+            return true
+
+        case .repeatThat:
+            transcript.append(TranscriptMessage(role: .user, text: text))
+            let line = lastSpokenText.isEmpty ? "I haven't said anything yet, sir." : lastSpokenText
+            announce(line, note: false)
+            return true
+
+        case .whatSeenToday:
+            transcript.append(TranscriptMessage(role: .user, text: text))
+            let todayStart = Calendar.current.startOfDay(for: Date())
+            let todayItems = unifiedStore.items.filter { $0.updatedAt >= todayStart && $0.status != .inCloset }
+            guard !todayItems.isEmpty else {
+                announce("We haven't logged any standout pieces today yet, sir.")
+                return true
+            }
+            let names = todayItems.prefix(4).map(\.title).joined(separator: ", ")
+            announce("Today we've logged \(todayItems.count) items, sir, including \(names).")
+            return true
+
+        case .recallItem(let query):
+            transcript.append(TranscriptMessage(role: .user, text: text))
+            let words = query.split(whereSeparator: { !$0.isLetter }).map { $0.lowercased() }.filter { $0.count >= 4 }
+            let match = unifiedStore.items.first { item in
+                let hay = "\(item.title) \(item.material) \(item.location)".lowercased()
+                return words.contains { hay.contains($0) }
+            } ?? resolveCurrentUnifiedItem()
+            guard let item = match else {
+                announce("I don't recall an item matching that yet, sir.")
+                return true
+            }
+            var parts = ["The \(item.title)"]
+            if !item.material.isEmpty { parts.append(item.material) }
+            if !item.conditionGrade.isEmpty { parts.append("grade \(item.conditionGrade)") }
+            if let ev = item.priceEvidence, ev.median > 0 { parts.append(ev.spokenPrice) }
+            else if !item.resaleText.isEmpty { parts.append(item.resaleText) }
+            if !item.verdict.isEmpty { parts.append(item.verdict) }
+            announce(parts.joined(separator: ", ") + ", sir.")
+            return true
+
+        case .compareLastTwo, .compare:
+            transcript.append(TranscriptMessage(role: .user, text: text))
+            if tripStore.fittingRoomActive, let tryOns = tripStore.activeTrip?.tryOns, tryOns.count >= 2 {
+                let a = tryOns[0], b = tryOns[1]
+                await sendDirect(text: "Compare these two try-ons in 1-2 crisp Jarvis sentences for fit, silhouette, and my Deep Autumn palette: First: \(a.label) (\(a.verdict)). Second: \(b.label) (\(b.verdict)).", image: nil)
+                return true
+            }
+            let recent = Array(unifiedStore.items.filter { $0.status != .inCloset }.prefix(2))
+            guard recent.count >= 2 else {
+                announce("Show me two items first so I can compare them cleanly, sir.")
+                return true
+            }
+            let descA = "\(recent[0].title) (size \(recent[0].size), grade \(recent[0].conditionGrade), value \(recent[0].estimatedValue))"
+            let descB = "\(recent[1].title) (size \(recent[1].size), grade \(recent[1].conditionGrade), value \(recent[1].estimatedValue))"
+            await sendDirect(text: "Compare these two pieces for me in 1-2 Jarvis sentences (fit, fabric, price, closet overlap): A: \(descA). B: \(descB). User asked: \(text)", image: nil)
+            return true
+
+        case .shouldIBuy:
+            transcript.append(TranscriptMessage(role: .user, text: text))
+            guard let item = resolveCurrentUnifiedItem() else {
+                let photo = await photoForQuestion()
+                await sendDirect(text: "Should I buy this? Give a clear yes or no and one crisp reason combining value, my size, condition, and my closet.", image: photo)
+                return true
+            }
+            let dup = ClosetCompatibility.evaluate(
+                category: ClosetItem.Category(rawValue: item.category) ?? .top,
+                name: item.itemType, colors: item.colors, styleTags: [], formality: item.formality, closet: closetStore.items
+            )
+            let budgetLeft: String = {
+                guard let b = tripStore.activeTrip?.budget, b > 0 else { return "" }
+                let spent = unifiedStore.basket(inTrip: tripStore.activeTrip?.id).compactMap(\.tagPrice).reduce(0, +)
+                return " Remaining budget: $\(Int(max(0, b - spent).rounded()))."
+            }()
+            if item.conditionGrade == "D" || item.conditionGrade == "F" {
+                announce("Pass on it, sir — grade \(item.conditionGrade) condition lowers the value too much.")
+                return true
+            }
+            if let dupName = dup.duplicateMatch {
+                announce("I'd lean no, sir — you already own a very similar \(dupName), unless the price is a steal.\(budgetLeft)")
+                return true
+            }
+            if item.estimatedValue >= Double(thriftStore.settings.minResale) {
+                announce("Yes, sir — solid value around $\(Int(item.estimatedValue.rounded())) and fits what you're building.\(budgetLeft)")
+            } else {
+                announce("Only if you genuinely love wearing it, sir — value is modest around $\(Int(item.estimatedValue.rounded())).\(budgetLeft)")
+            }
+            return true
+
+        case .tellMeMore:
+            transcript.append(TranscriptMessage(role: .user, text: text))
+            let item = resolveCurrentUnifiedItem()
+            let photo = await photoForQuestion()
+            let context = item.map { "Item context: \($0.title), material \($0.material), size \($0.size), grade \($0.conditionGrade), value \($0.resaleText). " } ?? ""
+            await sendDirect(text: "\(context)Give me the full read in 3-4 crisp spoken sentences: fabric, era, construction, condition, price evidence, and how to style it with my closet.", image: photo)
+            return true
+
+        case .fittingRoomOn:
+            transcript.append(TranscriptMessage(role: .user, text: text))
+            if stylistScanner.isScanning { stopStylistScan() }
+            if thriftScanner.isScanning { stopThriftScan() }
+            tripStore.fittingRoomActive = true
+            announce(settings.polite("Fitting room mode on") + " Camera is on request only; ask how does this look whenever you're ready.")
+            return true
+
+        case .fittingRoomOff:
+            transcript.append(TranscriptMessage(role: .user, text: text))
+            tripStore.fittingRoomActive = false
+            announce(settings.polite("Fitting room mode off"))
+            return true
+
+        case .whatToWearToday(let occasion):
+            transcript.append(TranscriptMessage(role: .user, text: text))
+            let weather = await WeatherService.fetchToday()
+            let weatherLine = weather?.promptSummary ?? "Weather unavailable — assume typical Montreal layers."
+            let occasionLine = occasion.map { "Occasion: \($0)." } ?? "Occasion: Montreal university day / everyday."
+            let prompt = "\(weatherLine) \(occasionLine) Suggest ONE complete outfit from my owned closet in two concise Jarvis sentences."
+            await sendDirect(text: prompt, image: nil)
+            return true
+
+        case .whatsMissingCloset:
+            transcript.append(TranscriptMessage(role: .user, text: text))
+            let prompt = "Looking at my owned closet and style profile, name the 1 or 2 wardrobe gaps that would unlock the most outfits, in two crisp Jarvis sentences."
+            await sendDirect(text: prompt, image: nil)
+            // Extract keywords from the spoken answer to feed scanner gap boost
+            let gapCues = ["pleated trousers", "wide trousers", "chelsea boots", "loafers", "knit polo", "half-zip", "wool overcoat", "boxy jacket", "overshirt", "cardigan"]
+            let foundGaps = gapCues.filter { lastSpokenText.lowercased().contains($0) }
+            if !foundGaps.isEmpty { tripStore.updateClosetGaps(foundGaps) }
+            return true
+
+        case .costToday:
+            transcript.append(TranscriptMessage(role: .user, text: text))
+            usageTracker.refreshActiveScanTime()
+            let cad = usageTracker.today.costCAD
+            let calls = usageTracker.today.claudeCalls
+            if cad < 0.01 {
+                announce("Less than one cent Canadian across \(calls) calls today, sir.")
+            } else {
+                announce(String(format: "About CA$%.2f across %d calls today, sir.", cad, calls))
+            }
+            return true
+
+        case .inspectCondition:
+            // Handled in Upgrade 11 (condition branch); stub safely if called before Upgrade 11
+            return false
+        }
+    }
+
+    private func resolveCurrentUnifiedItem() -> UnifiedItem? {
+        if let id = currentFocusItemId, let found = unifiedStore.items.first(where: { $0.id == id }) {
+            return found
+        }
+        if let seen = stylistScanner.currentItem() {
+            let record = unifiedStore.upsert(UnifiedItem(
+                tripId: tripStore.activeTrip?.id, storeName: tripStore.activeTrip?.storeName ?? "",
+                brand: seen.item.brand, itemType: seen.item.item,
+                colors: seen.item.color.isEmpty ? [] : [seen.item.color],
+                material: seen.item.quality, size: seen.item.size,
+                category: seen.item.closetCategory.rawValue, formality: seen.item.formality,
+                tagPrice: seen.item.tagPrice, priceEvidence: seen.evidence,
+                resaleText: seen.item.resale, verdict: seen.verdictCall?.rawValue ?? "",
+                location: seen.item.location, seenYaw: seen.seenYaw, status: .flagged
+            ), photo: seen.photo)
+            currentFocusItemId = record.id
+            return record
+        }
+        return unifiedStore.latestItem(inTrip: tripStore.activeTrip?.id)
     }
 
     private func addStylistUsage(_ usage: DirectClaudeClient.Usage) {

@@ -35,21 +35,31 @@ struct TagInsights: Sendable, Equatable {
 
 enum TagReader {
     private static let vintageCountries: [(label: String, pattern: String)] = [
-        ("USA", "made in usa"), ("USA", "made in the usa"), ("USA", "made in u.s.a"),
-        ("Canada", "made in canada"), ("Japan", "made in japan"), ("Italy", "made in italy"),
-        ("England", "made in england"), ("Scotland", "made in scotland"),
-        ("Portugal", "made in portugal"), ("France", "made in france"),
+        ("USA", "made in usa"), ("USA", "made in the usa"), ("USA", "made in u.s.a"), ("USA", "fait aux etats-unis"), ("USA", "fait aux états-unis"),
+        ("Canada", "made in canada"), ("Canada", "fait au canada"), ("Canada", "fabrique au canada"), ("Canada", "fabriqué au canada"),
+        ("Japan", "made in japan"), ("Japan", "fait au japon"), ("Japan", "fabriqué au japon"),
+        ("Italy", "made in italy"), ("Italy", "fait en italie"), ("Italy", "fabriqué en italie"),
+        ("England", "made in england"), ("England", "fait en angleterre"), ("Scotland", "made in scotland"),
+        ("Portugal", "made in portugal"), ("Portugal", "fait au portugal"),
+        ("France", "made in france"), ("France", "fait en france"), ("France", "fabriqué en france"),
     ]
 
-    private static let unionCues = ["ilgwu", "actwu", "unite", "union made", "amalgamated clothing"]
+    private static let unionCues = ["ilgwu", "actwu", "unite", "union made", "amalgamated clothing", "syndique", "syndiqué"]
 
     private static let fabricPatterns: [(label: String, cue: String)] = [
         ("100% wool", "100% wool"), ("100% wool", "pure new wool"), ("100% wool", "virgin wool"),
-        ("cashmere", "cashmere"), ("alpaca", "alpaca"), ("merino wool", "merino"),
-        ("lambswool", "lambswool"), ("mohair", "mohair"), ("100% linen", "100% linen"),
-        ("linen", "linen"), ("silk", "100% silk"), ("silk", "silk"),
-        ("goose down", "goose down"), ("down", "down fill"), ("selvedge", "selvedge"),
-        ("full-grain leather", "full grain"), ("suede", "suede"),
+        ("100% wool", "100% laine"), ("100% wool", "pure laine"), ("wool", "laine"),
+        ("cashmere", "cashmere"), ("cashmere", "cachemire"),
+        ("alpaca", "alpaca"), ("alpaca", "alpaga"),
+        ("merino wool", "merino"), ("merino wool", "mérinos"),
+        ("lambswool", "lambswool"), ("mohair", "mohair"),
+        ("100% linen", "100% linen"), ("100% linen", "100% lin"), ("linen", "linen"), ("linen", " lin "),
+        ("100% cotton", "100% coton"), ("cotton", "coton"),
+        ("100% silk", "100% silk"), ("100% silk", "100% soie"), ("silk", "silk"), ("silk", "soie"),
+        ("goose down", "goose down"), ("down", "down fill"), ("down", "duvet"),
+        ("selvedge", "selvedge"),
+        ("full-grain leather", "full grain"), ("leather", "cuir véritable"), ("leather", "cuir"),
+        ("suede", "suede"), ("suede", "daim"),
     ]
 
     /// Free, on-device extraction from Apple Vision OCR lines.
@@ -97,16 +107,31 @@ enum TagReader {
 
     private static func extractSize(from lines: [String]) -> String? {
         for line in lines {
-            if let explicit = firstMatch(in: line, pattern: #"(?i)\b(?:size|sz)\s*[:.]?\s*(XXS|XS|S|M|L|XL|XXL|XXXL|\d{2}[RSL]?|\d{2}\s*[xX]\s*\d{2})\b"#) {
-                return explicit.uppercased().replacingOccurrences(of: " ", with: "")
+            if let explicit = firstMatch(in: line, pattern: #"(?i)\b(?:size|sz|taille|grandeur)\s*[:.]?\s*(XXS|XS|TP|S|P|PETIT|M|MOYEN|L|G|GRAND|XL|TG|TRES\s*GRAND|XXL|TTG|XXXL|\d{2}[RSL]?|\d{2}\s*[xX/]\s*\d{2})\b"#) {
+                return normalizeFrenchSize(explicit)
             }
         }
         for line in lines {
             let trimmed = line.trimmingCharacters(in: .whitespacesAndNewlines).uppercased()
-            if ["XS", "S", "M", "L", "XL", "XXL"].contains(trimmed) { return trimmed }
-            if let waistInseam = firstMatch(in: trimmed, pattern: #"^(\d{2}[X]\d{2})$"#) { return waistInseam }
+            if ["XS", "TP", "S", "P", "M", "L", "G", "XL", "TG", "XXL", "PETIT", "MOYEN", "GRAND"].contains(trimmed) {
+                return normalizeFrenchSize(trimmed)
+            }
+            if let waistInseam = firstMatch(in: trimmed, pattern: #"^(\d{2}[X/]\d{2})$"#) { return waistInseam }
         }
         return nil
+    }
+
+    private static func normalizeFrenchSize(_ raw: String) -> String {
+        let up = raw.uppercased().replacingOccurrences(of: " ", with: "")
+        switch up {
+        case "TP": return "XS"
+        case "P", "PETIT": return "S"
+        case "MOYEN": return "M"
+        case "G", "GRAND": return "L"
+        case "TG", "TRESGRAND", "TRÈSGRAND": return "XL"
+        case "TTG": return "XXL"
+        default: return up
+        }
     }
 
     private static func matchesProfile(size: String, profile: StyleProfile) -> Bool? {
