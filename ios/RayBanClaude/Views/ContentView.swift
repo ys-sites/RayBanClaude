@@ -494,6 +494,7 @@ struct ContentView: View {
                         .foregroundStyle(Color.hudGold)
                     Text("·").foregroundStyle(Color.hudMuted)
                 }
+                POVRecordingBadge(recorder: viewModel.povRecorder)
                 if viewModel.activeFrameSource == .rayBan {
                     BatteryBadge(rayBanManager: viewModel.rayBanManager)
                 }

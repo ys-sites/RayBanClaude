@@ -1,5 +1,6 @@
 import Foundation
 import Combine
+import CoreMedia
 import UIKit
 import MWDATCore
 import MWDATCamera
@@ -59,6 +60,12 @@ final class RayBanManager: NSObject, ObservableObject, FrameSource {
     @Published private(set) var donned: Bool?
     /// Thrift live scan: camera stays on at a low frame rate, frames and head motion go to the scanner
     @Published private(set) var scanning = false
+    /// POV recording in progress: the camera idle-stop must not release the stream.
+    /// Set by SessionViewModel at recording start/stop.
+    var recordingActive = false
+    /// Raw HEVC sample buffers for POV recording — the same stream the AI sees.
+    /// Set by SessionViewModel; invoked on the MainActor from the video-frame listener.
+    var onVideoSampleBuffer: ((CMSampleBuffer) -> Void)?
     /// Head motion (IMU) arrives from the glasses during a scan
     @Published private(set) var motionActive = false
     @Published private(set) var hasActiveDevice: Bool = false
@@ -522,8 +529,9 @@ final class RayBanManager: NSObject, ObservableObject, FrameSource {
     private func scheduleIdleStop() {
         idleStopTask?.cancel()
         idleStopTask = nil
-        // The live scan keeps the camera on – it switches off when the scan ends
-        guard !scanning else { return }
+        // The live scan keeps the camera on – it switches off when the scan ends.
+        // A POV recording keeps it on too (the recorder needs the stream).
+        guard !scanning, !recordingActive else { return }
         idleStopTask = Task { [weak self, cameraKeepAlive] in
             try? await Task.sleep(nanoseconds: cameraKeepAlive)
             guard !Task.isCancelled, let self, self.isArmed else { return }
@@ -779,6 +787,12 @@ final class RayBanManager: NSObject, ObservableObject, FrameSource {
             let jpeg = isScanStream ? nil : gate.jpegIfDue(image)
             Task { @MainActor [weak self] in
                 guard let self, self.camera === cam else { return }
+                // POV recording reads the same stream the AI sees — one camera
+                // session, no competing capture. `frame.sampleBuffer` is the
+                // compressed HEVC frame the recorder passes through untouched.
+                if self.recordingActive, let sampleBuffer = frame.sampleBuffer {
+                    self.onVideoSampleBuffer?(sampleBuffer)
+                }
                 self.latestScanImage = image
                 if !self.loggedVideoFrameGeometry {
                     self.loggedVideoFrameGeometry = true

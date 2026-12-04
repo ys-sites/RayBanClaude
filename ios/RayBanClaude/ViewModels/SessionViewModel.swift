@@ -79,6 +79,8 @@ final class SessionViewModel: ObservableObject {
     let speechManager = SpeechManager()
     let cameraManager = CameraManager()
     let rayBanManager = RayBanManager()
+    /// POV recording: glasses/iPhone video + mic + JARVIS voice into one MP4.
+    let povRecorder = POVRecordingManager()
     let phoneActions = PhoneActionHandler()
     let directClient = DirectClaudeClient()
     /// Thrift mode: settings, cheat sheet and finds log
@@ -401,6 +403,41 @@ final class SessionViewModel: ObservableObject {
         NotificationCenter.default.publisher(for: .audioInterruptionEnded)
             .sink { [weak self] _ in self?.goIdle() }
             .store(in: &cancellables)
+
+        // POV recording hooks — set once; each source only forwards while a
+        // recording is active (flags cleared again when it stops), so there is
+        // no per-frame work while idle. One camera stream feeds both the AI
+        // and the recorder; one mic tap feeds both recognition and the recorder.
+        rayBanManager.onVideoSampleBuffer = { [weak self] sampleBuffer in
+            self?.povRecorder.appendGlassesSampleBuffer(sampleBuffer)
+        }
+        cameraManager.onSampleBuffer = { [weak self] sampleBuffer in
+            Task { @MainActor [weak self] in self?.povRecorder.appendIPhoneSampleBuffer(sampleBuffer) }
+        }
+        speechManager.onMicBuffer = { [weak self] buffer, time in
+            Task { @MainActor [weak self] in self?.povRecorder.appendMicBuffer(buffer, at: time) }
+        }
+        speechManager.onJarvisVoiceAudio = { [weak self] data, date in
+            self?.povRecorder.appendJarvisAudio(data, at: date)
+        }
+        povRecorder.onAborted = { [weak self] in
+            guard let self else { return }
+            self.rayBanManager.recordingActive = false
+            self.cameraManager.recordingActive = false
+            self.speechManager.povRecordingActive = false
+            self.restorePOVMicSource()
+        }
+        // Glasses disconnected mid-recording: pause cleanly instead of losing
+        // the file; the user resumes with voice or tap once they are back.
+        rayBanManager.$hasActiveDevice.removeDuplicates().sink { [weak self] hasDevice in
+            guard !hasDevice else { return }
+            DispatchQueue.main.async { [weak self] in
+                guard let self, self.povRecorder.state == .recording,
+                      self.povRecorder.recordingFromGlasses else { return }
+                self.povRecorder.pauseForInterruption(reason: "Glasses disconnected")
+                self.announce("Recording paused — the glasses disconnected. Say resume recording when they are back.")
+            }
+        }.store(in: &cancellables)
     }
 
     private func bridgeStateChanged(_ bridgeState: ClaudeBridge.ConnectionState) {
@@ -593,6 +630,8 @@ final class SessionViewModel: ObservableObject {
         audioSleepTask?.cancel()
         audioSleepTask = nil
         awaitingDismissFollowUp = false
+        // A recording keeps the mic and camera alive — never sleep them mid-recording.
+        guard !povRecorder.isActive else { return }
         guard !speechManager.isSpeaking, !isProcessing else { return }
         speechManager.releaseMicrophone()
         if !stylistScanner.isScanning && !thriftScanner.isScanning {
@@ -607,7 +646,7 @@ final class SessionViewModel: ObservableObject {
         audioSleepTask?.cancel()
         audioSleepTask = nil
         guard !config.wakeWordEnabled || (isInBackground && !config.listenWhenLocked) else { return }
-        guard !stylistScanner.isScanning, !thriftScanner.isScanning else { return }
+        guard !stylistScanner.isScanning, !thriftScanner.isScanning, !povRecorder.isActive else { return }
         let delay = UInt64(conversationIdleTimeout * 1_000_000_000)
         audioSleepTask = Task { [weak self] in
             try? await Task.sleep(nanoseconds: delay)
@@ -643,6 +682,18 @@ final class SessionViewModel: ObservableObject {
         isInBackground = (phase == .background)
         switch phase {
         case .background:
+            // The DAT SDK ends the camera session when the app backgrounds, so
+            // a recording cannot continue — finalize it and keep the partial video.
+            if povRecorder.isActive {
+                Task { [weak self] in
+                    guard let self else { return }
+                    _ = await self.povRecorder.finalizeForBackground()
+                    self.rayBanManager.recordingActive = false
+                    self.cameraManager.recordingActive = false
+                    self.speechManager.povRecordingActive = false
+                    self.restorePOVMicSource()
+                }
+            }
             let busyWithLiveWork = stylistScanner.isScanning || thriftScanner.isScanning
                 || speechManager.isSpeaking || isProcessing
             if !config.listenWhenLocked && !busyWithLiveWork {
@@ -684,6 +735,17 @@ final class SessionViewModel: ObservableObject {
     }
 
     func disconnect() {
+        // Stop any recording first, while the camera and mic are still up.
+        if povRecorder.isActive {
+            Task { [weak self] in
+                guard let self else { return }
+                await self.povRecorder.stop()
+                self.rayBanManager.recordingActive = false
+                self.cameraManager.recordingActive = false
+                self.speechManager.povRecordingActive = false
+                self.restorePOVMicSource()
+            }
+        }
         speechManager.releaseMicrophone()
         speechManager.stopSpeaking()
         cameraManager.stop()
@@ -1022,6 +1084,13 @@ final class SessionViewModel: ObservableObject {
             return
         }
         if let command = ThriftCommand.parse(text), await handleThriftCommand(command, text: text) {
+            return
+        }
+        // POV recording voice commands — local only, never a Claude request.
+        // Checked before the `guard !isProcessing` below so stop/pause work
+        // while Claude is still answering.
+        if let command = RecordingCommand.parse(text: text) {
+            await handleRecordingCommand(command, text: text)
             return
         }
         // Upgrade 8 Part B: "Which one?", "the other one", "the green one", "further left"
@@ -1805,6 +1874,143 @@ final class SessionViewModel: ObservableObject {
         restAfterSpeech = true
         announcedScanHit = false
         speak(text, audioPath: nil)
+    }
+
+    // MARK: - POV recording
+
+    /// Start a POV recording from the active camera (glasses when connected,
+    /// iPhone camera otherwise). The same stream the AI sees is reused.
+    func startPOVRecording() {
+        Task { await startPOVRecordingAsync() }
+    }
+
+    func stopPOVRecording() {
+        Task {
+            if let saved = await stopPOVRecordingAsync() {
+                announce("Video saved — \(saved.durationLabel). You'll find it in Settings, under Recording.")
+            }
+        }
+    }
+
+    func pausePOVRecording() {
+        povRecorder.pause()
+    }
+
+    func resumePOVRecording() {
+        Task { await resumePOVRecordingAsync() }
+    }
+
+    private func startPOVRecordingAsync() async {
+        guard povRecorder.state == .idle else { return }
+        // Wake the camera for the active source so frames are flowing before arming.
+        activeSource.prepareCapture()
+        if activeFrameSource == .iPhone, !cameraManager.isRunning {
+            _ = await startPhoneCameraForScan()
+        }
+        applyPOVMicSource()
+        povRecorder.start(videoSource: activeFrameSource,
+                          micLabel: AudioSessionManager.shared.microphoneLabel)
+        let started = povRecorder.state == .recording
+        rayBanManager.recordingActive = started
+        cameraManager.recordingActive = started
+        speechManager.povRecordingActive = started
+        if started {
+            announce("Recording started — \(povRecorder.videoSourceLabel) video, \(povRecorder.micLabel).")
+        } else if let error = povRecorder.lastError {
+            announce("I couldn't start the recording: \(error)")
+        }
+    }
+
+    /// Stops the recording, saves the file, and restores the pre-recording mic setup.
+    private func stopPOVRecordingAsync() async -> POVRecording? {
+        let saved = await povRecorder.stop()
+        rayBanManager.recordingActive = false
+        cameraManager.recordingActive = false
+        speechManager.povRecordingActive = false
+        restorePOVMicSource()
+        return saved
+    }
+
+    private func resumePOVRecordingAsync() async {
+        guard povRecorder.state == .paused else {
+            announce(povRecorder.state == .recording ? "Already recording." : "Nothing is recording right now.")
+            return
+        }
+        if povRecorder.recordingFromGlasses, !rayBanManager.glassesConnected {
+            announce("The glasses are still disconnected, so I can't resume the recording yet.")
+            return
+        }
+        povRecorder.resume()
+        announce("Recording resumed.")
+    }
+
+    /// Applies the recording's chosen microphone (Settings → Recording) by
+    /// switching the voice quality — the same mechanism as the voice-quality
+    /// setting, so the existing engine-restart path handles the route change.
+    /// Automatic leaves the current setup alone.
+    private func applyPOVMicSource() {
+        guard let quality = povRecorder.micSource.voiceQuality else { return }
+        let audio = AudioSessionManager.shared
+        guard audio.quality != quality else { return }
+        povRecorder.previousVoiceQuality = audio.quality
+        audio.quality = quality
+        if speechManager.isListening && !speechManager.isSpeaking {
+            try? audio.configureForVoiceChat()
+        }
+    }
+
+    /// Restores the voice quality from before the recording — but only if the
+    /// user hasn't changed it themselves since (their choice wins).
+    private func restorePOVMicSource() {
+        guard let previous = povRecorder.previousVoiceQuality else { return }
+        povRecorder.previousVoiceQuality = nil
+        guard let applied = povRecorder.micSource.voiceQuality else { return }
+        let audio = AudioSessionManager.shared
+        guard audio.quality == applied, audio.quality != previous else { return }
+        audio.quality = previous
+        if speechManager.isListening && !speechManager.isSpeaking {
+            try? audio.configureForVoiceChat()
+        }
+    }
+
+    /// POV recording voice commands — local only, never a Claude request.
+    private func handleRecordingCommand(_ command: POVRecordingCommand, text: String) async {
+        transcript.append(TranscriptMessage(role: .user, text: text))
+        switch command {
+        case .start:
+            if povRecorder.state == .recording {
+                announce("Already recording.")
+            } else if povRecorder.state == .paused {
+                await resumePOVRecordingAsync()
+            } else {
+                await startPOVRecordingAsync()
+            }
+        case .stop, .save:
+            guard povRecorder.isActive else {
+                announce("Nothing is recording right now.")
+                return
+            }
+            if let saved = await stopPOVRecordingAsync() {
+                announce("Video saved — \(saved.durationLabel). You'll find it in Settings, under Recording.")
+            } else {
+                announce("Recording stopped, but there was no video to save.")
+            }
+        case .pause:
+            guard povRecorder.state == .recording else {
+                announce("Nothing is recording right now.")
+                return
+            }
+            povRecorder.pause()
+            announce("Recording paused.")
+        case .resume:
+            await resumePOVRecordingAsync()
+        case .duration:
+            guard povRecorder.isActive else {
+                announce("Nothing is recording right now.")
+                return
+            }
+            announce("We've been recording for \(povRecorder.elapsedSpoken).")
+        }
     }
 
     /// Worth announcing (the scanner already checked confidence, minimum resale and repeats)

@@ -150,6 +150,17 @@ final class SpeechManager: NSObject, ObservableObject {
     var onListeningStopped: ((String?) -> Void)?
     /// User cut in while Jarvis was speaking – playback stopped immediately and listening continues seamlessly
     var onBargeIn: ((String) -> Void)?
+    /// POV recording: one synthesized JARVIS utterance (exact bytes, before playback).
+    /// Fired from `play(_:next:)` — every voice path flows through there.
+    var onJarvisVoiceAudio: ((Data, Date) -> Void)?
+    /// POV recording: raw mic PCM + tap time from the recognition tap.
+    /// Only forwarded while `povRecordingActive` is true (no idle cost).
+    var onMicBuffer: ((AVAudioPCMBuffer, AVAudioTime) -> Void)?
+    /// POV recording in progress — when true, the mic tap also feeds the recorder.
+    var povRecordingActive: Bool {
+        get { sink.micHookEnabled }
+        set { sink.micHookEnabled = newValue }
+    }
 
     /// Wake word active? Then it returns to standby after every command.
     var wakeWordEnabled = false
@@ -357,8 +368,8 @@ final class SpeechManager: NSObject, ObservableObject {
             guard format.channelCount > 0, format.sampleRate > 0 else {
                 throw SpeechError.inputNotReady
             }
-            inputNode.installTap(onBus: 0, bufferSize: 4096, format: format) { [sink] buffer, _ in
-                sink.append(buffer)
+            inputNode.installTap(onBus: 0, bufferSize: 4096, format: format) { [sink] buffer, when in
+                sink.append(buffer, at: when)
             }
             tapInstalled = true
         }
@@ -719,6 +730,9 @@ final class SpeechManager: NSObject, ObservableObject {
     /// All synthesized audio goes through `AudioDataPlayer`, so the voice-quality setting applies.
     /// - Parameter next: what happens after this piece (default: speaking is finished)
     private func play(_ audio: Data, next: (() -> Void)? = nil) {
+        // POV recording: tap the ORIGINAL synthesized bytes before Bluetooth
+        // playback — JARVIS's voice is never recorded acoustically via the mic.
+        onJarvisVoiceAudio?(audio, Date())
         prepareOutput()
         AudioDataPlayer.shared.play(data: audio) { [weak self] in
             if let next { next() } else { self?.finishSpeaking() }
@@ -844,11 +858,21 @@ final class RecognitionSink: @unchecked Sendable {
         lock.unlock()
     }
 
-    func append(_ buffer: AVAudioPCMBuffer) {
+    /// Raw mic PCM + its tap time, for POV recording. Only forwarded while
+    /// `micHookEnabled` is true (set by SessionViewModel at recording start/stop).
+    var onMicBuffer: ((AVAudioPCMBuffer, AVAudioTime) -> Void)?
+    var micHookEnabled = false
+
+    func append(_ buffer: AVAudioPCMBuffer, at time: AVAudioTime) {
         lock.lock()
         let current = request
         lock.unlock()
         current?.append(buffer)
+        if micHookEnabled { onMicBuffer?(buffer, time) }
+    }
+
+    func append(_ buffer: AVAudioPCMBuffer) {
+        append(buffer, at: AVAudioTime())
     }
 }
 

@@ -43,6 +43,18 @@ final class CameraManager: NSObject, ObservableObject, FrameSource {
     private nonisolated let processor = FrameProcessor()
     private var isConfigured = false
 
+    /// Raw iPhone sample buffers for POV recording (same session as the viewfinder).
+    var onSampleBuffer: ((CMSampleBuffer) -> Void)? {
+        get { processor.onSampleBuffer }
+        set { processor.onSampleBuffer = newValue }
+    }
+
+    /// POV recording in progress — while true, the processor forwards raw buffers.
+    var recordingActive: Bool {
+        get { processor.recordingActive }
+        set { processor.recordingActive = newValue }
+    }
+
     private var lastCodeValue: String?
     private var lastCodeTime: Date = .distantPast
     private let codeDebounceInterval: TimeInterval = 3.0
@@ -175,6 +187,11 @@ extension CameraManager: AVCaptureMetadataOutputObjectsDelegate {
 final class FrameProcessor: NSObject, AVCaptureVideoDataOutputSampleBufferDelegate, @unchecked Sendable {
     let queue = DispatchQueue(label: "camera.frames")
     var onFrame: ((Data) -> Void)?
+    /// Raw sample buffers for POV recording (same session as the viewfinder).
+    /// Set by SessionViewModel; only forwarded while `recordingActive` is true.
+    var onSampleBuffer: ((CMSampleBuffer) -> Void)?
+    /// POV recording in progress — set by SessionViewModel at start/stop.
+    var recordingActive = false
 
     private let context = CIContext()
     private let colorSpace = CGColorSpace(name: CGColorSpace.sRGB) ?? CGColorSpaceCreateDeviceRGB()
@@ -219,6 +236,8 @@ final class FrameProcessor: NSObject, AVCaptureVideoDataOutputSampleBufferDelega
         let quality = pendingQuality ?? jpegQuality
         if due || pendingQuality != nil { lastCapture = now }
         lock.unlock()
+        // POV recording gets the raw buffer before any JPEG conversion, on the capture queue.
+        if recordingActive { onSampleBuffer?(sampleBuffer) }
         guard due || pendingQuality != nil, let buffer = CMSampleBufferGetImageBuffer(sampleBuffer) else { return }
 
         let image = CIImage(cvPixelBuffer: buffer)

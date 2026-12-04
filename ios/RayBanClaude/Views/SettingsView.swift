@@ -29,6 +29,7 @@ struct SettingsView: View {
                     // 2. Glasses (Ray-Ban Meta & Camera)
                     rayBanSection
                     cameraSection
+                    RecordingSettingsSection(viewModel: viewModel)
                     // 3. Shopping (Trips, My stores, Thrift, Price data)
                     shoppingSection
                     ThriftSettingsSection(store: viewModel.thriftStore, scanner: viewModel.thriftScanner,
