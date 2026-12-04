@@ -200,7 +200,7 @@ final class ClaudeBridge: NSObject, ObservableObject {
             }
         }
         isRemote = false
-        state = .failed(lastError.localizedDescription)
+        state = .failed(UserFacingError.message(for: lastError, fallback: "Connection failed"))
     }
 
     // MARK: - Receiving

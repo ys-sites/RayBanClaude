@@ -216,7 +216,7 @@ final class PhoneActionHandler: NSObject, ObservableObject {
         do {
             place = try await locator.currentAddress()
         } catch {
-            return ActionResult(ok: false, message: error.localizedDescription)
+            return ActionResult(ok: false, message: UserFacingError.message(for: error, fallback: "Could not look up the location"))
         }
         guard let label = label?.trimmingCharacters(in: .whitespacesAndNewlines), !label.isEmpty else {
             return ActionResult(ok: true, message: "Current location: \(place)")

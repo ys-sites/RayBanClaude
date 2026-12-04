@@ -125,6 +125,13 @@ Custom JARVIS Voice Upgrade (branch `jarvis-voice`, built on `condition`, 04.12.
 - Not possible / not yet: tap and hold on the temple (Meta does not release the gesture), live translation, music, reading out notifications; Android app missing; PC bridge does not read the iPhone style profile.
 - The Windows installer is not signed with a paid certificate (SmartScreen warning).
 
+## v2.13.0 — camera calibration (branch `camera-calibration`, Prompt 12, Dec 2026)
+- Gaze camera calibration (QR samples, eye-level crop, wide 78% view by default), automatic glasses/iPhone camera selection, stale-photo guard, chat images (full frame + exact crop sent to Claude, source label, eye-level status), privacy fail-safe, keyboard coverage.
+- Usage screen gains an All-time total (Settings → Usage); PC / Claude-subscription use is not counted, only direct API (No PC) calls on the iPhone.
+- English-only UI: `CFBundleDevelopmentRegion` is `en` (was `de` from the German upstream, which made SDK errors appear in German); user-facing errors go through `UserFacingError` so a non-English system/SDK error text is replaced by a fixed English message.
+- Chat captures only claim "eye level ✓" when the calibration is verified (`calibratedAt` set by a completed calibration run); the stored "Sent" image is the exact JPEG sent to Claude.
+- Still to verify on real glasses: connected/disconnected/asleep camera, capture failure, reconnect during a request, wide/close-up cropping, QR calibration, keyboard layout. Pushes to this branch do not trigger the "Build iOS app" workflow — dispatch it manually (Actions → Build iOS app → Run workflow → `camera-calibration`).
+
 ## Important info
 - Tests/build: `cd channel && bun test` · `cd server && npm run build` · iOS via `ios-build.yml` (XcodeGen from `ios/project.yml`).
 - Other workflows: `server-tests.yml`, `windows-installer.yml`, `ios-screenshots.yml`, `vibeworks-check.yml`.

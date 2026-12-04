@@ -660,7 +660,7 @@ final class SessionViewModel: ObservableObject {
             do {
                 _ = try await Wearables.shared.handleUrl(url)
             } catch {
-                errorMessage = "Meta AI callback failed: \(error.localizedDescription)"
+                errorMessage = "Meta AI callback failed: \(UserFacingError.message(for: error, fallback: "please try again"))"
             }
         }
     }
@@ -706,8 +706,9 @@ final class SessionViewModel: ObservableObject {
             case .rayBan: try rayBanManager.start()
             }
         } catch {
-            frameSourceStatus = .error(error.localizedDescription)
-            errorMessage = error.localizedDescription
+            let message = UserFacingError.message(for: error, fallback: "Could not start the camera")
+            frameSourceStatus = .error(message)
+            errorMessage = message
         }
     }
 
@@ -761,7 +762,7 @@ final class SessionViewModel: ObservableObject {
             state = .listening
             errorMessage = nil
         } catch {
-            errorMessage = error.localizedDescription
+            errorMessage = UserFacingError.message(for: error, fallback: "Listening could not be started")
             goIdle()
         }
     }
@@ -965,7 +966,7 @@ final class SessionViewModel: ObservableObject {
                 armWatchdog(replyTimeout: false)
                 try await bridge.send(.init(id: id, text: text, source: activeFrameSource, mode: promptMode, image: image))
             } catch {
-                errorMessage = error.localizedDescription
+                errorMessage = UserFacingError.message(for: error, fallback: "Could not send the message")
                 finishProcessing()
             }
         } else {
@@ -1022,7 +1023,11 @@ final class SessionViewModel: ObservableObject {
             rollAppliedDegrees: result.rollAppliedDegrees,
             modeLabel: modeLabel,
             sourceLabel: fromGlasses ? "👓 Glasses" : "📱 iPhone",
-            wasClampedHard: result.wasClampedHard
+            wasClampedHard: result.wasClampedHard,
+            // Only verified when a real calibration run completed; the stored
+            // "Sent" crop is the exact JPEG payload sent to Claude.
+            calibrationVerified: calibrationStore.calibration.isVerified,
+            sentJPEG: jpeg
         )
         return (jpeg, safeCrop, record.id)
     }
@@ -1057,7 +1062,8 @@ final class SessionViewModel: ObservableObject {
                 gazeBox: result.normalizedBox,
                 rollAppliedDegrees: result.rollAppliedDegrees,
                 modeLabel: "Calibration",
-                wasClampedHard: result.wasClampedHard
+                wasClampedHard: result.wasClampedHard,
+                calibrationVerified: updated.isVerified
             ).id
         }
         transcript.append(TranscriptMessage(
@@ -1182,7 +1188,7 @@ final class SessionViewModel: ObservableObject {
             }
             speak(spokenReply, audioPath: nil)
         } catch {
-            errorMessage = error.localizedDescription
+            errorMessage = UserFacingError.message(for: error, fallback: "Could not reach Claude")
             finishProcessing()
         }
     }
@@ -1267,7 +1273,7 @@ final class SessionViewModel: ObservableObject {
             finishProcessing()
             speak(response.text, audioPath: nil)
         } catch {
-            errorMessage = error.localizedDescription
+            errorMessage = UserFacingError.message(for: error, fallback: "Could not reach Claude")
             finishProcessing()
         }
     }
@@ -1341,7 +1347,7 @@ final class SessionViewModel: ObservableObject {
                                         text: photo == nil ? "(Photo not possible – camera not ready)" : "",
                                         source: activeFrameSource, mode: promptMode, image: photo, inReplyTo: id))
         } catch {
-            errorMessage = error.localizedDescription
+            errorMessage = UserFacingError.message(for: error, fallback: "Could not send the photo")
         }
     }
 
@@ -1356,7 +1362,7 @@ final class SessionViewModel: ObservableObject {
         do {
             try await bridge.sendActionResult(id: action.id, result: result)
         } catch {
-            errorMessage = error.localizedDescription
+            errorMessage = UserFacingError.message(for: error, fallback: "Could not send the result to the PC")
         }
     }
 
@@ -1415,7 +1421,7 @@ final class SessionViewModel: ObservableObject {
             try await bridge.sendPermission(requestId: request.id, allow: allow)
             transcript.append(TranscriptMessage(role: .system, text: allow ? "✅ \(request.toolName) allowed" : "⛔ \(request.toolName) denied"))
         } catch {
-            errorMessage = error.localizedDescription
+            errorMessage = UserFacingError.message(for: error, fallback: "Could not send your answer to the PC")
         }
     }
 
@@ -1528,7 +1534,8 @@ final class SessionViewModel: ObservableObject {
                 modeLabel: "Thrift",
                 wasClampedHard: eyeLevel.wasClampedHard,
                 usedFullFrameFallback: usedFallback,
-                addToRecentStrip: true
+                addToRecentStrip: true,
+                calibrationVerified: self.calibrationStore.calibration.isVerified
             )
         }
         scanner.onHit = { [weak self] result, evidence in self?.announceScanHit(result, evidence: evidence) }
@@ -1628,7 +1635,8 @@ final class SessionViewModel: ObservableObject {
                 rollAppliedDegrees: eye.rollAppliedDegrees,
                 modeLabel: "Thrift",
                 wasClampedHard: eye.wasClampedHard,
-                usedFullFrameFallback: hit.usedFullFrameFallback
+                usedFullFrameFallback: hit.usedFullFrameFallback,
+                calibrationVerified: calibrationStore.calibration.isVerified
             ).id
         }
         transcript.append(TranscriptMessage(role: .assistant,
@@ -1942,7 +1950,8 @@ final class SessionViewModel: ObservableObject {
                 modeLabel: "Stylist",
                 wasClampedHard: eyeLevel.wasClampedHard,
                 usedFullFrameFallback: usedFallback,
-                addToRecentStrip: true
+                addToRecentStrip: true,
+                calibrationVerified: self.calibrationStore.calibration.isVerified
             )
         }
         scanner.onViewUpdated = { [weak self] items in self?.viewResolver.update(from: items) }
@@ -2117,7 +2126,8 @@ final class SessionViewModel: ObservableObject {
                     rollAppliedDegrees: eye.rollAppliedDegrees,
                     modeLabel: "Stylist",
                     wasClampedHard: eye.wasClampedHard,
-                    usedFullFrameFallback: seen.usedFullFrameFallback
+                    usedFullFrameFallback: seen.usedFullFrameFallback,
+                    calibrationVerified: calibrationStore.calibration.isVerified
                 )
                 pendingStylistRemarkCaptureId = cap.id
             }

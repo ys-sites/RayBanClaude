@@ -265,7 +265,7 @@ final class RayBanManager: NSObject, ObservableObject, FrameSource {
             connectionStatus = .connecting
             try await wearables.startRegistration()
         } catch {
-            connectionStatus = .error("Registration failed: \(error.localizedDescription)")
+            connectionStatus = .error("Registration failed: \(UserFacingError.message(for: error, fallback: "please try again"))")
         }
     }
 
@@ -274,7 +274,7 @@ final class RayBanManager: NSObject, ObservableObject, FrameSource {
         do {
             try await wearables.startUnregistration()
         } catch {
-            connectionStatus = .error("Unregistering failed: \(error.localizedDescription)")
+            connectionStatus = .error("Unregistering failed: \(UserFacingError.message(for: error, fallback: "please try again"))")
         }
     }
 
@@ -569,7 +569,10 @@ final class RayBanManager: NSObject, ObservableObject, FrameSource {
             }
         } catch {
             lastCaptureFailure = .permissionMissing
-            connectionStatus = .error("Camera permission not possible: \(error.localizedDescription)")
+            // The SDK error text is localized (it used to come back in German);
+            // show a fixed English message and keep the raw error in diagnostics only.
+            print("[Glasses] Camera permission check failed: \(error.localizedDescription)")
+            connectionStatus = .error("Camera permission not possible – the glasses are switched off or disconnected")
             return false
         }
         return true
@@ -1183,7 +1186,7 @@ final class RayBanManager: NSObject, ObservableObject, FrameSource {
         case .datAppOnTheGlassesUpdateRequired: return "Update needed on the glasses – the Meta AI app will open."
         case .insufficientSDKVersion: return "This app version is too old for the glasses – please update RayBan Claude."
         case .dwaUnavailable, .dwaOutOfStuRange: return "Glasses software reports a problem – open the Meta AI app and update the glasses."
-        default: return "Glasses session failed: \(error.localizedDescription)"
+        default: return "Glasses session failed: \(UserFacingError.message(for: error, fallback: "please restart the app"))"
         }
     }
 
@@ -1199,7 +1202,7 @@ final class RayBanManager: NSObject, ObservableObject, FrameSource {
         case .timeout: return "Timed out – try again."
         case .videoStreamingError, .audioStreamingError: return "Video stream interrupted – reconnect."
         case .internalError: return "Internal SDK error – restart the app."
-        default: return "Glasses error: \(error.localizedDescription)"
+        default: return "Glasses error: \(UserFacingError.message(for: error, fallback: "please try again"))"
         }
     }
 }

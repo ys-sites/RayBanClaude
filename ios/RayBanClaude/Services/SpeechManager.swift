@@ -608,7 +608,7 @@ final class SpeechManager: NSObject, ObservableObject {
                 play(data)
             } catch {
                 print("[Speech] Audio from the PC could not be played (\(error.localizedDescription)) – iPhone voice")
-                onVoiceNote?("Voice audio from the PC failed (\(error.localizedDescription)) – using the iPhone voice")
+                onVoiceNote?("Voice audio from the PC failed (\(UserFacingError.message(for: error, fallback: "unknown error"))) – using the iPhone voice")
                 guard isCurrent(generation) else { return }
                 let formatted = SpeechTextFormatter.formatForEar(fallbackText, languageCode: languageCode)
                 speakWithApple(formatted.isEmpty ? fallbackText : formatted, generation: generation)

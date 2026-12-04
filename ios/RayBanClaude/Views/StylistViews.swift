@@ -333,7 +333,7 @@ struct StyleProfileView: View {
                         importNotice = try viewModel.importStyleProfileFile(from: url)
                     }
                 } catch {
-                    importNotice = "Could not import that JSON file: \(error.localizedDescription)"
+                    importNotice = "Could not import that JSON file: \(UserFacingError.message(for: error, fallback: "the file could not be read"))"
                 }
             case .failure:
                 importNotice = "No file was imported."

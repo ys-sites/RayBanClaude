@@ -601,7 +601,7 @@ struct SettingsView: View {
                 testResult = (true, "OK – token valid")
                 UINotificationFeedbackGenerator().notificationOccurred(.success)
             } catch {
-                testResult = (false, error.localizedDescription)
+                testResult = (false, UserFacingError.message(for: error, fallback: "Connection test failed"))
                 UINotificationFeedbackGenerator().notificationOccurred(.error)
             }
             isTesting = false

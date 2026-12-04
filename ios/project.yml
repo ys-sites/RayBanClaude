@@ -4,7 +4,7 @@ name: RayBanClaude
 options:
   bundleIdPrefix: com.raybanclaude
   deploymentTarget:
-    iOS: "17.2"          # Mindestversion des Meta Wearables DAT SDK 1.x
+    iOS: "17.2"          # Minimum version of the Meta Wearables DAT SDK 1.x
   xcodeVersion: "26.4"   # DAT SDK 1.x is built with Swift 6.3
 
 configFiles:

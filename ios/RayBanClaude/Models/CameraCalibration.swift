@@ -32,6 +32,12 @@ struct CameraCalibration: Codable, Equatable, Sendable {
     var showLastScanCrop: Bool
     var calibratedAt: Date?
 
+    /// True once a real calibration run has completed: `CameraCalibrationController`
+    /// sets `calibratedAt` when the QR calibration finishes, and it is persisted
+    /// with the calibration. The default (never calibrated) calibration is NOT
+    /// verified — chat captures must never claim "eye level ✓" for it.
+    var isVerified: Bool { calibratedAt != nil }
+
     static let cropFractionRange: ClosedRange<CGFloat> = 0.45...0.80
     static let rollDeadbandDegrees: Double = 3.0
     static let maxRollCorrectionDegrees: Double = 25.0
