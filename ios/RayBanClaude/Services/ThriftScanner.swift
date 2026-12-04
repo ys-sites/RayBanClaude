@@ -11,7 +11,7 @@ struct GrayThumbnail: Sendable {
     static let sharpnessSide = 64
 
     init?(_ image: UIImage, side: Int) {
-        guard let cgImage = image.cgImage else { return nil }
+        guard let cgImage = ImageTools.cgImage(of: image) else { return nil }
         var buffer = [UInt8](repeating: 0, count: side * side)
         let drawn = buffer.withUnsafeMutableBytes { raw -> Bool in
             guard let context = CGContext(
@@ -230,20 +230,24 @@ struct ThriftScanClient {
     /// - Returns: the parsed result (nil if the reply was not valid JSON) and the token usage
     func scan(image: UIImage, systemPrompt: String, apiKey: String) async throws -> (ThriftScanResult?, DirectClaudeClient.Usage) {
         guard let endpoint = Self.endpoint, let jpeg = Self.encode(image) else { throw ScanError.badResponse(0) }
+        // Mixed-type JSON pieces need explicit types in Swift
+        let system: [[String: Any]] = [
+            ["type": "text", "text": systemPrompt, "cache_control": ["type": "ephemeral"]],
+        ]
+        let source: [String: Any] = ["type": "base64", "media_type": "image/jpeg", "data": jpeg.base64EncodedString()]
+        let content: [[String: Any]] = [
+            ["type": "image", "source": source],
+            ["type": "text", "text": "Check this view. JSON only."],
+        ]
+        let message: [String: Any] = ["role": "user", "content": content]
         let body: [String: Any] = [
             "model": Self.model,
             "max_tokens": Self.maxTokens,
             // Thinking would use up the tiny token budget – a scan is a quick yes/no
             "thinking": ["type": "disabled"],
             // Explicit cache breakpoint on the fixed system prompt only (the image changes every time)
-            "system": [["type": "text", "text": systemPrompt, "cache_control": ["type": "ephemeral"]]],
-            "messages": [[
-                "role": "user",
-                "content": [
-                    ["type": "image", "source": ["type": "base64", "media_type": "image/jpeg", "data": jpeg.base64EncodedString()]],
-                    ["type": "text", "text": "Check this view. JSON only."],
-                ],
-            ]],
+            "system": system,
+            "messages": [message],
         ]
         var request = URLRequest(url: endpoint)
         request.httpMethod = "POST"

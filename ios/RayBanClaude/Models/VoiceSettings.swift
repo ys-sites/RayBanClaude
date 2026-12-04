@@ -66,8 +66,35 @@ struct KokoroVoiceOption: Identifiable, Hashable {
         KokoroVoiceOption(id: "am_fenrir", name: "Fenrir – US, male, deep"),
         KokoroVoiceOption(id: "bf_emma", name: "Emma – UK, female"),
         KokoroVoiceOption(id: "bm_george", name: "George – UK, male"),
+        KokoroVoiceOption(id: "bm_lewis", name: "Lewis – UK, male"),
+        KokoroVoiceOption(id: "bm_fable", name: "Fable – UK, male"),
+        KokoroVoiceOption(id: "bm_daniel", name: "Daniel – UK, male"),
+        KokoroVoiceOption(id: butlerId, name: "Butler – UK, male (George + Lewis + Daniel, lower)"),
     ]
 
     static let defaultId = "am_michael"
     static let speedRange: ClosedRange<Double> = 0.7...1.4
+
+    // MARK: Butler preset
+
+    /// Blended voice, built on the iPhone from the three source voices. The `bm_` prefix keeps it
+    /// valid for FluidAudio, which then loads `bm_butler.bin` like any downloaded voice pack.
+    static let butlerId = "bm_butler"
+    /// Style-vector weights (sum 1): George carries the warmth, Lewis and Daniel the crisp diction
+    static let butlerBlend: [(voice: String, weight: Float)] = [
+        ("bm_george", 0.4), ("bm_lewis", 0.3), ("bm_daniel", 0.3),
+    ]
+    /// Pitch shift after synthesis, in cents (100 = one semitone) – slightly lower, still natural
+    static let butlerPitchCents: Float = -90
+
+    /// Default voice of the Stylist persona
+    static let stylistDefaultId = butlerId
+
+    static func pitchCents(for voice: String) -> Float {
+        voice == butlerId ? butlerPitchCents : 0
+    }
+
+    static func name(for id: String) -> String {
+        all.first { $0.id == id }?.name ?? id
+    }
 }

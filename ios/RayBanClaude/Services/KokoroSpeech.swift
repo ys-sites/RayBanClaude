@@ -1,4 +1,5 @@
 import Foundation
+import AVFoundation
 import FluidAudio
 
 /// Kokoro-82M text-to-speech on the iPhone (CoreML via FluidAudio's `KokoroAneManager`).
@@ -87,8 +88,10 @@ final class KokoroSpeech: ObservableObject {
         if let loadTask { return await loadTask.value }
         state = .loading
         let task = Task<Bool, Never> { [weak self] in
-            let manager = KokoroAneManager(defaultVoice: voice)
             do {
+                // A blended preset must exist as a file before FluidAudio looks for it
+                try await KokoroSpeech.ensureBlend(for: voice)
+                let manager = KokoroAneManager(defaultVoice: voice)
                 // Finds the cached models; fetches only small missing pieces (G2P, voice pack)
                 try await manager.initialize(preloadVoices: [voice])
                 self?.manager = manager
@@ -110,7 +113,46 @@ final class KokoroSpeech: ObservableObject {
     func synthesize(_ text: String, voice: String, speed: Double) async throws -> Data {
         guard let manager, state == .ready else { throw KokoroSpeechError.notReady }
         let clamped = min(max(speed, KokoroVoiceOption.speedRange.lowerBound), KokoroVoiceOption.speedRange.upperBound)
-        return try await manager.synthesize(text: text, voice: voice, speed: Float(clamped))
+        try await Self.ensureBlend(for: voice)
+        let cents = KokoroVoiceOption.pitchCents(for: voice)
+        guard cents != 0 else {
+            return try await manager.synthesize(text: text, voice: voice, speed: Float(clamped))
+        }
+        let result = try await manager.synthesizeDetailed(text: text, voice: voice, speed: Float(clamped))
+        let samples = result.samples
+        let sampleRate = result.sampleRate
+        // Pitch shift off the main thread (a few milliseconds per sentence)
+        return try await Task.detached(priority: .userInitiated) {
+            try PitchShifter.wav(samples: samples, sampleRate: sampleRate, cents: cents)
+        }.value
+    }
+
+    // MARK: - Blended presets (Butler)
+
+    /// Butler blend already written in this app session
+    private static var blendReady = false
+
+    /// For a blended preset: download the source voices (about 0.5 MB each, once) and write
+    /// the weighted average of their style vectors as `bm_butler.bin` next to the other voice packs.
+    private static func ensureBlend(for voice: String) async throws {
+        guard voice == KokoroVoiceOption.butlerId, !blendReady else { return }
+        // Returns the existing model folder without downloading again
+        let repoDir = try await KokoroAneResourceDownloader.ensureModels()
+        let target = repoDir.appendingPathComponent("\(voice).bin")
+        let expectedCount = KokoroAneConstants.voicePackRows * KokoroAneConstants.voicePackCols
+        var blend = [Float](repeating: 0, count: expectedCount)
+        for source in KokoroVoiceOption.butlerBlend {
+            let url = try await KokoroAneResourceDownloader.ensureVoicePack(source.voice, repoDirectory: repoDir)
+            let pack = try KokoroAneVoicePack.load(from: url)
+            guard pack.storage.count == expectedCount else { throw KokoroSpeechError.badVoicePack }
+            for index in blend.indices {
+                blend[index] += pack.storage[index] * source.weight
+            }
+        }
+        // Validates the size before anything is written
+        let pack = try KokoroAneVoicePack(storage: blend)
+        try pack.binaryData.write(to: target, options: .atomic)
+        blendReady = true
     }
 
     /// Delete the downloaded model to free storage.
@@ -123,6 +165,7 @@ final class KokoroSpeech: ObservableObject {
             try? FileManager.default.removeItem(at: support.appendingPathComponent("fluidaudio"))
         }
         UserDefaults.standard.set(false, forKey: Self.downloadedKey)
+        Self.blendReady = false
         state = .notDownloaded
     }
 
@@ -149,4 +192,76 @@ final class KokoroSpeech: ObservableObject {
 
 enum KokoroSpeechError: Error {
     case notReady
+    case badVoicePack
+}
+
+/// Lowers (or raises) the pitch of synthesized speech without changing its speed,
+/// with Apple's time-pitch unit rendered offline, and wraps the result as 16-bit WAV.
+enum PitchShifter {
+    /// Render in pieces of this many frames
+    private static let chunkFrames: AVAudioFrameCount = 4096
+    /// Extra render time so the unit's internal delay doesn't cut off the last syllable
+    private static let tailSeconds = 0.15
+
+    static func wav(samples: [Float], sampleRate: Int, cents: Float) throws -> Data {
+        let shifted = cents == 0 ? samples : try shift(samples, sampleRate: sampleRate, cents: cents)
+        return wavData(shifted, sampleRate: sampleRate)
+    }
+
+    private static func shift(_ samples: [Float], sampleRate: Int, cents: Float) throws -> [Float] {
+        guard !samples.isEmpty,
+              let format = AVAudioFormat(standardFormatWithSampleRate: Double(sampleRate), channels: 1),
+              let input = AVAudioPCMBuffer(pcmFormat: format, frameCapacity: AVAudioFrameCount(samples.count)),
+              let inputChannel = input.floatChannelData?[0] else { return samples }
+        input.frameLength = AVAudioFrameCount(samples.count)
+        for index in samples.indices { inputChannel[index] = samples[index] }
+
+        let engine = AVAudioEngine()
+        let player = AVAudioPlayerNode()
+        let pitch = AVAudioUnitTimePitch()
+        pitch.pitch = cents
+        engine.attach(player)
+        engine.attach(pitch)
+        engine.connect(player, to: pitch, format: format)
+        engine.connect(pitch, to: engine.mainMixerNode, format: format)
+        try engine.enableManualRenderingMode(.offline, format: format, maximumFrameCount: chunkFrames)
+        try engine.start()
+        defer {
+            player.stop()
+            engine.stop()
+        }
+        player.scheduleBuffer(input, completionHandler: nil)
+        player.play()
+
+        guard let chunk = AVAudioPCMBuffer(pcmFormat: engine.manualRenderingFormat, frameCapacity: chunkFrames) else {
+            return samples
+        }
+        let total = AVAudioFramePosition(samples.count) + AVAudioFramePosition(Double(sampleRate) * tailSeconds)
+        var output: [Float] = []
+        output.reserveCapacity(Int(total))
+        while engine.manualRenderingSampleTime < total {
+            let remaining = AVAudioFrameCount(total - engine.manualRenderingSampleTime)
+            let status = try engine.renderOffline(min(chunkFrames, remaining), to: chunk)
+            guard status == .success, let channel = chunk.floatChannelData?[0] else { break }
+            output.append(contentsOf: UnsafeBufferPointer(start: channel, count: Int(chunk.frameLength)))
+        }
+        return output.isEmpty ? samples : output
+    }
+
+    /// 16-bit mono PCM WAV
+    private static func wavData(_ samples: [Float], sampleRate: Int) -> Data {
+        var data = Data()
+        func append<T: FixedWidthInteger>(_ value: T) {
+            withUnsafeBytes(of: value.littleEndian) { data.append(contentsOf: $0) }
+        }
+        let byteCount = UInt32(samples.count * 2)
+        data.append(contentsOf: Array("RIFF".utf8)); append(UInt32(36) + byteCount)
+        data.append(contentsOf: Array("WAVEfmt ".utf8)); append(UInt32(16)); append(UInt16(1)); append(UInt16(1))
+        append(UInt32(sampleRate)); append(UInt32(sampleRate * 2)); append(UInt16(2)); append(UInt16(16))
+        data.append(contentsOf: Array("data".utf8)); append(byteCount)
+        for sample in samples {
+            append(Int16(max(-1, min(1, sample)) * Float(Int16.max)))
+        }
+        return data
+    }
 }

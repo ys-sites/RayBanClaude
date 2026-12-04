@@ -242,10 +242,35 @@ final class ThriftStore: ObservableObject {
     }
 
     func deleteFinds(at offsets: IndexSet) {
-        for index in offsets {
+        for index in offsets.sorted(by: >) where finds.indices.contains(index) {
             if let url = photoURL(for: finds[index]) { try? FileManager.default.removeItem(at: url) }
+            finds.remove(at: index)
         }
-        finds.remove(atOffsets: offsets)
+        saveFinds()
+    }
+
+    /// For the style backup: every find photo by file name
+    func photoData() -> [String: Data] {
+        var photos: [String: Data] = [:]
+        for find in finds {
+            guard let file = find.photoFile, let url = photoURL(for: find), let data = try? Data(contentsOf: url) else { continue }
+            photos[file] = data
+        }
+        return photos
+    }
+
+    /// Backup import: finds that aren't here yet, with their photos
+    func merge(_ imported: [ThriftFind], photos: [String: Data]) {
+        let known = Set(finds.map(\.id))
+        for var find in imported where !known.contains(find.id) {
+            if let file = find.photoFile, let data = photos[file], let dir = findsDirectory {
+                if (try? data.write(to: dir.appendingPathComponent(file), options: .atomic)) == nil { find.photoFile = nil }
+            } else {
+                find.photoFile = nil
+            }
+            finds.append(find)
+        }
+        finds.sort { $0.date > $1.date }
         saveFinds()
     }
 

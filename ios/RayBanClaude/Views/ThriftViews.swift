@@ -94,9 +94,8 @@ struct ThriftSettingsSection: View {
             Stepper(value: $store.settings.minResale, in: ThriftSettings.minResaleRange, step: 5) {
                 LabeledContent("Minimum resale", value: "$\(store.settings.minResale)")
             }
-            sizeField("Tops", text: $store.settings.sizeTops, placeholder: "e.g. M")
-            sizeField("Pants", text: $store.settings.sizePants, placeholder: "e.g. 32x32")
-            sizeField("Shoes", text: $store.settings.sizeShoes, placeholder: "e.g. US 10")
+            // Sizes are edited in Settings → Stylist → Style profile (one place for both modes)
+            LabeledContent("Your sizes", value: store.settings.sizesText ?? "Set in Style profile")
             Picker("Resale platform", selection: $store.settings.platform) {
                 ForEach(ResalePlatform.allCases) { Text($0.label).tag($0) }
             }
@@ -292,7 +291,7 @@ private struct FindThumbnail: View {
 }
 
 /// The iOS share sheet (Files, AirDrop, Mail …) for the exported CSV and photos
-private struct ActivityView: UIViewControllerRepresentable {
+struct ActivityView: UIViewControllerRepresentable {
     let items: [URL]
 
     func makeUIViewController(context: Context) -> UIActivityViewController {

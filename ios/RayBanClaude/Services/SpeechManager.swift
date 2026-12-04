@@ -150,6 +150,9 @@ final class SpeechManager: NSObject, ObservableObject {
     private var voiceEngine: VoiceEngine = .apple
     private var kokoroVoice: String = KokoroVoiceOption.defaultId
     private var kokoroSpeed: Double = 1.0
+    /// Persona voice (Stylist → Butler): spoken with Kokoro whenever the Kokoro model is downloaded,
+    /// whatever the main voice engine is. nil = the normal voice.
+    var personaVoice: String?
     /// Every answer gets a number – a cancelled answer must not play its remaining parts
     private var speechGeneration = 0
 
@@ -440,6 +443,10 @@ final class SpeechManager: NSObject, ObservableObject {
         stopSpeaking()
         isSpeaking = true
         let generation = speechGeneration
+        if let persona = personaVoice, KokoroSpeech.supports(languageCode: languageCode), KokoroSpeech.shared.isDownloaded {
+            speakWithKokoro(text, generation: generation, voice: persona)
+            return
+        }
         switch voiceEngine {
         case .elevenLabs:
             guard let client = elevenLabsClient else {
@@ -457,23 +464,22 @@ final class SpeechManager: NSObject, ObservableObject {
                 }
             }
         case .kokoro where KokoroSpeech.supports(languageCode: languageCode):
-            speakWithKokoro(text, generation: generation)
+            speakWithKokoro(text, generation: generation, voice: kokoroVoice)
         case .kokoro, .apple:
             speakWithApple(text)
         }
     }
 
     /// Kokoro: the first sentence plays as soon as it is ready, the rest is synthesized meanwhile.
-    private func speakWithKokoro(_ text: String, generation: Int) {
+    private func speakWithKokoro(_ text: String, generation: Int, voice: String) {
         let kokoro = KokoroSpeech.shared
         guard kokoro.isReady else {
             // Not downloaded, still downloading or still loading → Apple voice for this answer
-            if kokoro.isDownloaded { Task { await kokoro.load(voice: kokoroVoice) } }
+            if kokoro.isDownloaded { Task { await kokoro.load(voice: voice) } }
             speakWithApple(text)
             return
         }
         let parts = KokoroSpeech.splitFirstSentence(text)
-        let voice = kokoroVoice
         let speed = kokoroSpeed
         Task {
             let first: Data

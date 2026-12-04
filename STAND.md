@@ -33,7 +33,15 @@ Thrift mode (branch `thrift-mode`, built on `upgrade-voice-audio`, 03.12.; build
 - Head pause via Meta's experimental `MWDATMotion` (IMU) when available, always backed up by 32×32 picture comparison.
 - "good call" / "bad call" / "save that" → finds log (thumbnails, CSV + photo export). Settings → Thrift: minimum resale, sizes, platform, cost limit, tick sound, editable flag/skip cheat sheet.
 
+Personal stylist (branch `stylist`, built on `thrift-mode`, 03.12.; version 2.3.0, build 15):
+- **Stylist mode** (gold, butler persona, "sir" / first name / nothing; 1–2 sentences). Speaks with its own Kokoro voice, default **Butler** = style vectors of bm_george 0.4 + bm_lewis 0.3 + bm_daniel 0.3 written as `bm_butler.bin` next to the FluidAudio voice packs, pitch −90 cents via `AVAudioUnitTimePitch` (offline). New Kokoro voices bm_lewis, bm_fable, bm_daniel.
+- **Stylist scan** (`StylistScanner.swift`): scan speed Continuous (default) or On pause. Continuous: Apple Vision text recognition ~3/s on the iPhone (brand cheat sheet + loved brands, fuzzy; quality words), Claude Haiku at most ~1/s with up to 2 in flight on text hit / pause / scene change; every item in the frame as JSON (768 px, JPEG 0.6, max 220 tokens, thinking off, cached prompt with cheat sheet + profile summary); stale results dropped; one web search (sold prices, brand+item+color only) for items ≥ 0.75, max 15 per scan; "you walked past it" remarks, ≥ 20 s apart (quiet 40 / chatty 12, very high scores 6). Auto-stop 30 min, cost limit, glasses folded/off/camera gone, iPhone critical heat; falls back to On pause when the iPhone is hot or battery < 20 %.
+- **Style profile** (`StyleProfile.swift`, Application Support, `.completeFileProtection`): sizes, fit, build, undertone, colors/brands/styles with counts (1 mention nudges, 2 or "never/always" sticks), budget. Voice setup ("set up my style profile", 8 questions), learning from comments via a Haiku JSON extraction checked against an allowlist and the user's own words; Settings with plain-English summary, delete buttons, Undo. Sizes now live here (Thrift uses them).
+- Shortlist ("save it", "where was it", "what's on my shortlist", "clear shortlist"), "quiet" / "talk more". One-file backup (profile + shortlist + finds with photos) via share sheet, import via Files.
+- Not done: style profile for the PC bridge (would touch `channel/`; skipped as risk).
+
 ## Done recently
+- 2026-12-03: Personal stylist + Butler voice (branch `stylist`). Not tested on hardware.
 - 2026-12-03: Thrift mode + live scan (branch `thrift-mode`). Not tested on hardware.
 - 2026-12-03: Version 2.2.0 (branch `upgrade-voice-audio`): voice quality modes, Kokoro voice, lower API cost. Not tested on hardware.
 - 2026-10-24: Version 2.1.0 on `main`: iPhone app in Jarvis look + glasses gestures (off by default); handover from the local chats (18.–20.10.) incorporated.
@@ -43,6 +51,7 @@ Thrift mode (branch `thrift-mode`, built on `upgrade-voice-audio`, 03.12.; build
 - 2026-10-18: Import as RayBan Claude, security holes fixed, Windows support, Meta DAT 1.0.1, German.
 
 ## Open / next steps
+- Build and test `stylist` (contains 2.2.0 + Thrift + Stylist; none of the three branches has been built in CI yet). Real-store test of continuous mode: OCR hit rate at 7 fps medium resolution, remark timing, cost per 10 min, battery/heat of glasses and iPhone; listen to the Butler blend and tune weights/pitch.
 - Test Thrift mode in a real store: does Motion attach (needs Motion enabled for the app in the Wearables Developer Center / developer mode)? Tune the pause, blur (minSharpness 25) and same-item (10) thresholds; check hit quality and cost per 10 min.
 - Test 2.2.0 on hardware: the voice-quality modes with the glasses (does the camera still work in "High quality, iPhone mic"? does "while speaking" break the DAT session?), Kokoro download/latency/stability (FluidAudio warns of an Apple BNNS crash in long Kokoro sessions on iOS 26.4+, issue #889), small print at 1024 px. Then decide the defaults.
 - **None of this has been tested on real hardware (glasses + iPhone)** – the most important open point; background listening is also untested.

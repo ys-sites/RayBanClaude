@@ -74,6 +74,17 @@ final class SessionViewModel: ObservableObject {
     let thriftStore = ThriftStore()
     /// Thrift live scan
     let thriftScanner = ThriftScanner()
+    /// Personal stylist: style profile, shortlist, stylist scan
+    let styleStore = StyleProfileStore()
+    let stylistStore = StylistStore()
+    let stylistScanner = StylistScanner()
+    private let feedbackClient = StyleFeedbackClient()
+    /// Voice setup of the style profile: current question (nil = not running)
+    @Published private(set) var interviewStep: Int?
+    /// Setup paused (silence or "stop") – "set up my style profile" continues here
+    private var pausedInterviewStep: Int?
+    /// Time to answer a setup question
+    private let interviewAnswerTimeout: TimeInterval = 12
     /// What Claude remembers about you – in demo mode only in memory
     let memory = MemoryStore(persistent: !DemoMode.isActive)
 
@@ -119,6 +130,7 @@ final class SessionViewModel: ObservableObject {
         setupSpeechCallbacks()
         setupPhoneActions()
         setupThrift()
+        setupStylist()
         memory.onChange = { [weak self] in self?.syncMemory() }
         if DemoMode.isActive {
             loadDemo()
@@ -342,6 +354,11 @@ final class SessionViewModel: ObservableObject {
             guard let self, self.state == .speaking else { return }
             let afterFind = self.announcedScanHit
             self.announcedScanHit = false
+            // Style profile setup: wait for the answer to the question just asked
+            if self.interviewStep != nil && self.canTalk && !self.restAfterSpeech {
+                self.startListening(noSpeechTimeout: self.interviewAnswerTimeout)
+                return
+            }
             if self.restAfterSpeech {
                 self.restAfterSpeech = false
                 self.goIdle()
@@ -368,6 +385,7 @@ final class SessionViewModel: ObservableObject {
         // Listening ended without a command (silence, error) → back to standby
         speechManager.onListeningStopped = { [weak self] _ in
             guard let self, self.state == .listening else { return }
+            if self.interviewStep != nil { self.pauseInterview() }
             self.goIdle()
         }
     }
@@ -641,7 +659,19 @@ final class SessionViewModel: ObservableObject {
             goIdle()
             return
         }
+        if interviewStep != nil {
+            await handleInterviewAnswer(text)
+            return
+        }
+        if let command = StylistCommand.parse(text, inStylistMode: isStylistMode),
+           await handleStylistCommand(command, text: text) {
+            return
+        }
         if let command = ThriftCommand.parse(text), await handleThriftCommand(command, text: text) {
+            return
+        }
+        // Stylist mode: a comment about taste or fit teaches the style profile
+        if isStylistMode, config.hasDirectKey, StylistCommand.looksLikeFeedback(text), await handleStyleFeedback(text) {
             return
         }
         guard !isProcessing else {
@@ -666,7 +696,7 @@ final class SessionViewModel: ObservableObject {
         goIdle() // while Claude is thinking, the app keeps responding to "Hey Claude"
         // Like Meta AI: photo only if the question needs one – otherwise the camera stays off.
         // In Thrift mode every question is about the item in front of you.
-        let wantsPhoto = VisionIntent.needsImage(text) || isThriftMode
+        let wantsPhoto = VisionIntent.needsImage(text) || isThriftMode || isStylistMode
         let image = wantsPhoto ? await photoForQuestion() : nil
 
         if currentRoute == .direct {
@@ -743,6 +773,7 @@ final class SessionViewModel: ObservableObject {
             sessionUsage.add(answer.usage)
             sessionModel = config.directModel
             if thriftScanner.isScanning { thriftScanner.addUsage(answer.usage) }
+            if stylistScanner.isScanning { stylistScanner.addUsage(answer.usage) }
             finishProcessing()
             speak(answer.text, audioPath: nil)
         } catch {
@@ -975,7 +1006,13 @@ final class SessionViewModel: ObservableObject {
 
     /// The active mode as sent to Claude – Thrift mode carries the user's sizes, platform and cheat sheet
     private var promptMode: VisionMode {
-        isThriftMode ? VisionMode.makeThrift(prompt: thriftStore.settings.chatPrompt) : modeManager.activeMode
+        if isThriftMode { return VisionMode.makeThrift(prompt: thriftStore.settings.chatPrompt) }
+        if isStylistMode {
+            return VisionMode.makeStylist(prompt: StylistPrompts.chat(settings: stylistStore.settings,
+                                                                      thrift: thriftStore.settings,
+                                                                      profile: styleStore.profile))
+        }
+        return modeManager.activeMode
     }
 
     private func setupThrift() {
@@ -1135,6 +1172,387 @@ final class SessionViewModel: ObservableObject {
         thriftStore.addFind(brand: recent?.result.brand ?? "", item: recent?.result.item ?? "",
                             resale: recent?.result.resale ?? "", verdict: .none, photo: photo)
         announce("Saved.")
+    }
+
+    // MARK: - Stylist
+
+    var isStylistMode: Bool { modeManager.activeMode.id == VisionMode.stylist.id }
+
+    private func setupStylist() {
+        let scanner = stylistScanner
+        scanner.currentImage = { [weak self] in self?.rayBanManager.latestImage }
+        scanner.cameraRunning = { [weak self] in
+            guard let glasses = self?.rayBanManager else { return false }
+            glasses.keepScanCameraAlive()
+            return glasses.isRunning
+        }
+        scanner.maySpeakNow = { [weak self] in
+            guard let self else { return false }
+            return self.interviewStep == nil && !self.isProcessing && !self.speechManager.isSpeaking
+                && (self.state == .standby || self.state == .idle)
+        }
+        scanner.settings = { [weak self] in self?.stylistStore.settings ?? StylistSettings() }
+        scanner.thrift = { [weak self] in self?.thriftStore.settings ?? ThriftSettings() }
+        scanner.profile = { [weak self] in self?.styleStore.profile ?? StyleProfile() }
+        scanner.apiKey = { [weak self] in self?.config.anthropicAPIKey ?? "" }
+        scanner.onFrameSent = { [weak self] in
+            if self?.thriftStore.settings.tickSound == true { Chime.shared.playTick() }
+        }
+        scanner.onRemark = { [weak self] remark in self?.speakStylistRemark(remark) }
+        scanner.onNote = { [weak self] note in
+            self?.transcript.append(TranscriptMessage(role: .system, text: "🛍 \(note)"))
+        }
+        scanner.onStop = { [weak self] reason in self?.stylistScanStopped(reason) }
+
+        rayBanManager.$hingesOpen
+            .removeDuplicates()
+            .sink { [weak self] open in if open == false { self?.stylistScanner.stop(.glassesFolded) } }
+            .store(in: &cancellables)
+        rayBanManager.$donned
+            .removeDuplicates()
+            .sink { [weak self] worn in if worn == false { self?.stylistScanner.stop(.glassesOff) } }
+            .store(in: &cancellables)
+        // @Published delivers the new value before it is stored – pass it on instead of reading it back
+        modeManager.$activeMode
+            .map(\.id)
+            .removeDuplicates()
+            .sink { [weak self] id in
+                guard let self else { return }
+                if id != VisionMode.stylist.id { self.stylistScanner.stop(.modeChanged) }
+                self.applyPersonaVoice(modeId: id, settings: self.stylistStore.settings)
+            }
+            .store(in: &cancellables)
+        stylistStore.$settings
+            .sink { [weak self] settings in
+                guard let self else { return }
+                self.applyPersonaVoice(modeId: self.modeManager.activeMode.id, settings: settings)
+            }
+            .store(in: &cancellables)
+        styleStore.$profile
+            .dropFirst()
+            .receive(on: DispatchQueue.main)
+            .sink { [weak self] profile in
+                self?.syncThriftSizes(from: profile)
+                self?.stylistScanner.refreshPrompt()
+            }
+            .store(in: &cancellables)
+        migrateThriftSizes()
+    }
+
+    /// The Stylist speaks with its own Kokoro voice (default: Butler)
+    private func applyPersonaVoice(modeId: String, settings: StylistSettings) {
+        let voice = settings.voice
+        speechManager.personaVoice = modeId == VisionMode.stylist.id && !voice.isEmpty ? voice : nil
+    }
+
+    /// Sizes live in the style profile; Thrift mode uses the same ones
+    private func syncThriftSizes(from profile: StyleProfile) {
+        var thrift = thriftStore.settings
+        thrift.sizeTops = profile.sizeTops
+        thrift.sizePants = profile.pantsSize
+        thrift.sizeShoes = profile.sizeShoes
+        if thrift != thriftStore.settings { thriftStore.settings = thrift }
+    }
+
+    /// Once: sizes entered under Thrift before the profile existed move into the profile
+    private func migrateThriftSizes() {
+        let thrift = thriftStore.settings
+        let profile = styleStore.profile
+        guard profile.sizeTops.isEmpty, profile.pantsWaist.isEmpty, profile.sizeShoes.isEmpty,
+              thrift.sizesText != nil else { return }
+        styleStore.update("Sizes from Thrift settings") {
+            $0.sizeTops = thrift.sizeTops
+            $0.pantsWaist = thrift.sizePants
+            $0.sizeShoes = thrift.sizeShoes
+        }
+    }
+
+    /// Start button in Stylist mode, "start stylist", or "start scanning" in Stylist mode
+    func startStylistScan() {
+        let polite = stylistStore.settings
+        guard !stylistScanner.isScanning else {
+            announce(polite.polite("I'm already watching"))
+            return
+        }
+        guard config.hasDirectKey else {
+            announce("The stylist needs your Claude API key. Add it in Settings under No PC.")
+            return
+        }
+        guard activeFrameSource == .rayBan, rayBanManager.isRegistered else {
+            announce("The stylist needs the Ray-Ban glasses connected.")
+            return
+        }
+        if !isStylistMode { modeManager.setActiveMode(VisionMode.stylist) }
+        notice = "Starting the glasses camera …"
+        goIdle()
+        Task { [weak self] in
+            guard let self else { return }
+            let started = await self.rayBanManager.beginScanning(detector: self.stylistScanner.detector)
+            self.notice = nil
+            guard started else {
+                self.announce("The glasses camera did not start, so the stylist is off.")
+                return
+            }
+            guard self.isStylistMode, self.rayBanManager.scanning else {
+                self.rayBanManager.endScanning()
+                return
+            }
+            self.stylistStore.startTrip()
+            self.stylistScanner.start()
+            self.transcript.append(TranscriptMessage(role: .system,
+                text: "🛍 Stylist scan on – \(self.stylistScanner.effectiveSpeed.shortLabel)"))
+            self.announce(self.stylistStore.settings.polite("At your service"), note: false)
+        }
+    }
+
+    func stopStylistScan() {
+        if stylistScanner.isScanning {
+            stylistScanner.stop(.user)
+        } else {
+            rayBanManager.endScanning() // still starting up
+        }
+    }
+
+    private func stylistScanStopped(_ reason: StylistScanner.StopReason) {
+        rayBanManager.endScanning()
+        transcript.append(TranscriptMessage(role: .system, text: "🛍 \(reason.note)"))
+        guard !isProcessing else { return }
+        announce("Stylist off.", note: false)
+    }
+
+    /// Unprompted remark from the scan: chime, then one or two sentences in the persona's voice
+    private func speakStylistRemark(_ remark: StylistScanner.Remark) {
+        guard stylistScanner.isScanning, !isProcessing, !speechManager.isSpeaking,
+              state == .standby || state == .idle else { return }
+        transcript.append(TranscriptMessage(role: .system, text: remark.transcript))
+        UINotificationFeedbackGenerator().notificationOccurred(.success)
+        speechManager.stopListening()
+        state = .speaking
+        Chime.shared.playFind()
+        Task { [weak self, findChimeLead] in
+            try? await Task.sleep(nanoseconds: findChimeLead)
+            guard let self, self.state == .speaking, !self.speechManager.isSpeaking else { return }
+            self.restAfterSpeech = false
+            self.announcedScanHit = true // brief follow-up listening: "save it" without "Hey Claude"
+            self.speak(remark.text, audioPath: nil)
+        }
+    }
+
+    /// - Returns: true if handled (otherwise the text goes to Claude as a normal question)
+    private func handleStylistCommand(_ command: StylistCommand, text: String) async -> Bool {
+        let settings = stylistStore.settings
+        transcript.append(TranscriptMessage(role: .user, text: text))
+        switch command {
+        case .setupProfile:
+            startStyleInterview()
+        case .start:
+            startStylistScan()
+        case .stop:
+            if stylistScanner.isScanning { stopStylistScan() } else { announce("The stylist isn't scanning right now.") }
+        case .saveIt:
+            await saveToShortlist()
+        case .whereWasIt:
+            announce(whereWasIt(), note: false)
+        case .readShortlist:
+            announce(shortlistSummary(), note: false)
+        case .clearShortlist:
+            stylistStore.clearTrip()
+            announce(settings.polite("Shortlist cleared"))
+        case .quieter:
+            stylistStore.settings.talkativeness = settings.talkativeness.quieter
+            announce(settings.polite("Of course") + " I'll speak up less.")
+        case .talkMore:
+            stylistStore.settings.talkativeness = settings.talkativeness.louder
+            announce(settings.polite("With pleasure") + " I'll mention more.")
+        }
+        return true
+    }
+
+    private func saveToShortlist() async {
+        let seen = stylistScanner.currentItem()
+        var photo = seen?.photo
+        if photo == nil, rayBanManager.isRunning { photo = rayBanManager.latestImage }
+        if photo == nil, let data = await activeSource.capturePhoto() { photo = UIImage(data: data) }
+        let item = seen?.item
+        let entry = stylistStore.add(brand: item?.brand ?? "", item: item?.item ?? "", color: item?.color ?? "",
+                                     location: item?.location ?? "", resale: item?.resale ?? "", photo: photo)
+        transcript.append(TranscriptMessage(role: .system, text: "🛍 Shortlist: \(entry.title)"))
+        announce(stylistStore.settings.polite(item == nil ? "Saved" : "Put aside"), note: false)
+    }
+
+    private func whereWasIt() -> String {
+        let settings = stylistStore.settings
+        let entry = stylistStore.tripEntries.first
+        let title: String
+        let location: String
+        let date: Date
+        if let entry {
+            title = entry.title
+            location = entry.location
+            date = entry.date
+        } else if let seen = stylistScanner.lastAnnounced, let at = stylistScanner.lastAnnouncedAt {
+            title = StylistScanner.describe(seen.item)
+            location = seen.item.location
+            date = at
+        } else {
+            return settings.polite("Nothing saved on this trip yet")
+        }
+        let minutes = Int(Date().timeIntervalSince(date) / 60)
+        let when = minutes < 1 ? "a moment ago" : (minutes == 1 ? "about a minute ago" : "about \(minutes) minutes ago")
+        let place = location.isEmpty ? "– I didn't catch where –" : (location.lowercased().hasPrefix("on ") ? location : "on the \(location)")
+        return "\(settings.addressPrefix)the \(title) was \(place), \(when)."
+            .replacingOccurrences(of: "^t", with: "T", options: .regularExpression)
+    }
+
+    private func shortlistSummary() -> String {
+        let settings = stylistStore.settings
+        let entries = stylistStore.tripEntries
+        guard !entries.isEmpty else { return settings.polite("Your shortlist is empty so far") }
+        let names = entries.prefix(5).map(\.title)
+        let list = names.count == 1 ? names[0] : names.dropLast().joined(separator: ", ") + " and " + (names.last ?? "")
+        let more = entries.count > names.count ? ", and \(entries.count - names.count) more" : ""
+        let count = entries.count == 1 ? "One item" : "\(entries.count) items"
+        return "\(settings.addressPrefix)\(settings.addressPrefix.isEmpty ? count : count.lowercased()): \(list)\(more)."
+    }
+
+    // MARK: Learning from comments
+
+    /// - Returns: false if the comment held nothing for the profile (it then goes to Claude as a question)
+    private func handleStyleFeedback(_ text: String) async -> Bool {
+        let item = stylistScanner.currentItem()?.item
+        let context = item.map { StyleFeedbackClient.Context(brand: $0.brand, item: $0.item, color: $0.color) }
+        do {
+            let (updates, usage) = try await feedbackClient.extract(said: text, context: context, question: nil,
+                                                                    apiKey: config.anthropicAPIKey)
+            addStylistUsage(usage)
+            let changes = applyProfileUpdates(updates, said: text, context: context, setupAnswer: false)
+            guard !changes.isEmpty else { return false }
+            transcript.append(TranscriptMessage(role: .user, text: text))
+            transcript.append(TranscriptMessage(role: .system, text: "🧠 Style profile: \(changes.joined(separator: "; "))"))
+            announce(stylistStore.settings.polite("Noted"), note: false)
+            return true
+        } catch {
+            print("[Stylist] Feedback extraction failed: \(error)")
+            return false
+        }
+    }
+
+    @discardableResult
+    private func applyProfileUpdates(_ updates: [ProfileUpdate], said: String, context: StyleFeedbackClient.Context?,
+                                     setupAnswer: Bool) -> [String] {
+        guard !updates.isEmpty else { return [] }
+        var changes: [String] = []
+        styleStore.update(setupAnswer ? "Setup answer" : "Learned from \"\(said.prefix(40))\"") { profile in
+            for update in updates {
+                if let change = update.apply(to: &profile, said: said, context: context, setupAnswer: setupAnswer) {
+                    changes.append(change)
+                }
+            }
+        }
+        return changes
+    }
+
+    private func addStylistUsage(_ usage: DirectClaudeClient.Usage) {
+        sessionUsage.add(usage)
+        if stylistScanner.isScanning { stylistScanner.addUsage(usage) }
+    }
+
+    // MARK: Style profile setup by voice
+
+    func startStyleInterview() {
+        guard config.hasDirectKey else {
+            announce("Setting up the profile by voice needs your Claude API key. You can also fill it in under Settings, Style profile.")
+            return
+        }
+        let step = pausedInterviewStep ?? 0
+        pausedInterviewStep = nil
+        interviewStep = step
+        let intro = step == 0
+            ? "Let's set up your style profile: eight quick questions. Say skip to pass, or stop to finish later. "
+            : "Let's carry on. "
+        askInterview(intro + StylistPrompts.interviewQuestions[step])
+    }
+
+    private func askInterview(_ text: String) {
+        transcript.append(TranscriptMessage(role: .assistant, text: text))
+        restAfterSpeech = false
+        announcedScanHit = false
+        speak(text, audioPath: nil)
+    }
+
+    private func handleInterviewAnswer(_ text: String) async {
+        guard let step = interviewStep else { return }
+        transcript.append(TranscriptMessage(role: .user, text: text))
+        if StylistCommand.isStop(text) {
+            finishInterview(pausedAt: step)
+            return
+        }
+        if !StylistCommand.isSkip(text) {
+            do {
+                let (updates, usage) = try await feedbackClient.extract(
+                    said: text, context: nil, question: StylistPrompts.interviewQuestions[step], apiKey: config.anthropicAPIKey)
+                addStylistUsage(usage)
+                let changes = applyProfileUpdates(updates, said: text, context: nil, setupAnswer: true)
+                if !changes.isEmpty {
+                    transcript.append(TranscriptMessage(role: .system, text: "🧠 Style profile: \(changes.joined(separator: "; "))"))
+                }
+            } catch {
+                transcript.append(TranscriptMessage(role: .system, text: "🧠 Couldn't reach Claude – that answer was not saved"))
+            }
+        }
+        guard interviewStep == step else { return }
+        let next = step + 1
+        if next < StylistPrompts.interviewQuestions.count {
+            interviewStep = next
+            askInterview("Noted. " + StylistPrompts.interviewQuestions[next])
+        } else {
+            finishInterview(pausedAt: nil)
+        }
+    }
+
+    /// - Parameter pausedAt: the question to continue with later (nil = finished)
+    private func finishInterview(pausedAt step: Int?) {
+        interviewStep = nil
+        pausedInterviewStep = step
+        if step == nil {
+            announce(stylistStore.settings.polite("Thank you") + " Your style profile is set, and I'll keep learning as we go.", note: false)
+        } else {
+            announce("No problem. Say \"set up my style profile\" to carry on.", note: false)
+        }
+    }
+
+    /// No answer in time: pause and continue later at the same question
+    private func pauseInterview() {
+        guard let step = interviewStep else { return }
+        interviewStep = nil
+        pausedInterviewStep = step
+        transcript.append(TranscriptMessage(role: .system, text: "🧠 Profile setup paused – say \"set up my style profile\" to carry on"))
+    }
+
+    // MARK: Backup (profile + shortlist + finds in one file)
+
+    func exportStyleBackup() throws -> URL {
+        var photos = thriftStore.photoData()
+        for entry in stylistStore.shortlist {
+            guard let file = entry.photoFile, let url = stylistStore.photoURL(for: entry),
+                  let data = try? Data(contentsOf: url) else { continue }
+            photos[file] = data
+        }
+        let backup = StyleBackup(profile: styleStore.profile, stylist: stylistStore.settings,
+                                 shortlist: stylistStore.shortlist, finds: thriftStore.finds, photos: photos)
+        return try backup.write()
+    }
+
+    /// - Returns: what was restored, in plain English
+    func importStyleBackup(from url: URL) throws -> String {
+        let backup = try StyleBackup.read(from: url)
+        styleStore.replace(with: backup.profile)
+        var settings = backup.stylist
+        settings.firstName = String(settings.firstName.prefix(40))
+        stylistStore.settings = settings
+        stylistStore.merge(backup.shortlist, photos: backup.photos)
+        thriftStore.merge(backup.finds, photos: backup.photos)
+        return "Restored your style profile, \(backup.shortlist.count) shortlist items and \(backup.finds.count) finds."
     }
 
     // MARK: - History

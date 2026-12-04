@@ -144,9 +144,26 @@ struct VisionMode: Identifiable, Codable, Equatable {
         )
     }
 
+    /// Personal stylist and butler: knows the user's style profile. At question time the app uses
+    /// `makeStylist(prompt:)` with the profile, the form of address and the cheat sheet.
+    static let stylist = makeStylist(prompt: StylistPrompts.chat(settings: StylistSettings(), thrift: ThriftSettings(),
+                                                                 profile: StyleProfile()))
+
+    static func makeStylist(prompt: String) -> VisionMode {
+        VisionMode(
+            id: "stylist",
+            name: "Stylist",
+            icon: "sparkles",
+            color: "#C8A24A",
+            systemPrompt: prompt,
+            quickActions: ["Does it fit me?", "How does it look on me?", "What's on my shortlist?", "Price check"],
+            isBuiltIn: true
+        )
+    }
+
     static let builtInModes: [VisionMode] = [
         general, translator, surroundings, mechanic, hvac, plumber, electrician,
-        qrScanner, inventory, safetyInspector, documentReader, thrift,
+        qrScanner, inventory, safetyInspector, documentReader, thrift, stylist,
     ]
 }
 
