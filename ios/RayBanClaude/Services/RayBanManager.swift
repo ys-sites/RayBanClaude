@@ -92,6 +92,7 @@ final class RayBanManager: NSObject, ObservableObject, FrameSource {
     private var inputs: Inputs?
     private let sessionTokens = ListenerTokenBag()
     private let streamTokens = ListenerTokenBag()
+    private let photoTokens = ListenerTokenBag()
     private let inputsTokens = ListenerTokenBag()
     private let deviceTokens = ListenerTokenBag()
     private var registrationTask: Task<Void, Never>?
@@ -542,6 +543,7 @@ final class RayBanManager: NSObject, ObservableObject, FrameSource {
         let photo: Data? = await withCheckedContinuation { continuation in
             let id = photoRequest.begin(continuation, timeout: photoTimeout)
             photoToken = id
+            if let camera { subscribeToPhoto(camera, requestID: id) }
             if !stream.capturePhoto(format: .jpeg) { photoRequest.resolve(nil, id: id) }
         }
         if let photo {
@@ -768,6 +770,7 @@ final class RayBanManager: NSObject, ObservableObject, FrameSource {
 
         let isScanStream = scanning
         stream.videoFramePublisher.listen { [weak self, gate, scanTap] frame in
+            let receivedAt = Date()
             // Conversion off the main thread, only the result goes to the UI
             guard let rawImage = frame.makeUIImage() else { return }
             let image = Self.applyOrientationOverride(rawImage)
@@ -793,14 +796,25 @@ final class RayBanManager: NSObject, ObservableObject, FrameSource {
                     self.latestImage = image
                     self.frameCount += 1
                 }
-                if let jpeg { self.latestFrame = jpeg; self.latestFrameAt = Date() }
+                if let jpeg { self.latestFrame = jpeg; self.latestFrameAt = receivedAt }
             }
         }.store(in: streamTokens)
 
+        stream.errorPublisher.listen { [weak self] error in
+            Task { @MainActor [weak self] in
+                guard let self, self.camera === cam else { return }
+                self.handle(error: error)
+            }
+        }.store(in: streamTokens)
+    }
+
+    private func subscribeToPhoto(_ cam: Camera, requestID: UUID) {
+        photoTokens.clear()
+        let stream = cam.stream
         stream.photoDataPublisher.listen { [weak self] photo in
             let data = photo.data
             Task { @MainActor [weak self] in
-                guard let self, self.camera === cam else { return }
+                guard let self, self.camera === cam, self.photoRequest.id == requestID else { return }
                 if !self.loggedPhotoGeometry, let ui = UIImage(data: data) {
                     self.loggedPhotoGeometry = true
                     let pxW = ui.cgImage?.width ?? Int(ui.size.width)
@@ -813,17 +827,11 @@ final class RayBanManager: NSObject, ObservableObject, FrameSource {
                 }
                 if let raw = UIImage(data: data) {
                     let adjusted = Self.applyOrientationOverride(raw)
-                    self.resolvePhoto(ImageTools.normalizedUp(adjusted).jpegData(compressionQuality: 0.9))
-                } else { self.resolvePhoto(nil) }
+                    self.photoRequest.resolve(ImageTools.normalizedUp(adjusted).jpegData(compressionQuality: 0.9), id: requestID)
+                } else { self.photoRequest.resolve(nil, id: requestID) }
             }
-        }.store(in: streamTokens)
+        }.store(in: photoTokens)
 
-        stream.errorPublisher.listen { [weak self] error in
-            Task { @MainActor [weak self] in
-                guard let self, self.camera === cam else { return }
-                self.handle(error: error)
-            }
-        }.store(in: streamTokens)
     }
 
     private func handle(state: StreamState) {
@@ -902,6 +910,7 @@ final class RayBanManager: NSObject, ObservableObject, FrameSource {
     private func stopCamera(status: FrameSourceStatus) {
         resolvePhoto(nil)
         photoRequest.cancel()
+        photoTokens.clear()
         latestFrameAt = .distantPast
         streamTokens.clear()
         camera?.stop()

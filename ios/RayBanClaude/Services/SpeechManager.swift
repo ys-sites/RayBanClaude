@@ -219,8 +219,11 @@ final class SpeechManager: NSObject, ObservableObject {
         setLanguage(languageCode)
         // Glasses connected/disconnected, phone call, etc.: the input format changes, the recording must be set up again
         NotificationCenter.default.addObserver(forName: .AVAudioEngineConfigurationChange, object: nil, queue: .main) { [weak self] notification in
-            guard let self, notification.object as? AVAudioEngine === self.audioEngine else { return }
-            Task { @MainActor in self.engineConfigurationChanged() }
+            let engine = notification.object as? AVAudioEngine
+            Task { @MainActor in
+                guard let self, self.audioEngine === engine else { return }
+                self.engineConfigurationChanged()
+            }
         }
     }
 
