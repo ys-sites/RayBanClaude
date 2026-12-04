@@ -706,7 +706,7 @@ final class RayBanManager: NSObject, ObservableObject, FrameSource {
         }
         guard await waitUntilStarted(session), deviceSession === session else {
             if deviceSession === session {
-                teardown(status: .error("Glasses not responding. Switched on, temples open, within Bluetooth range?"))
+                teardown(status: .error("Meta device session did not reach started state before the deadline."))
             }
             return nil
         }

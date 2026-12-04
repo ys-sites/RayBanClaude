@@ -1091,8 +1091,8 @@ final class SessionViewModel: ObservableObject {
     /// Captures a photo, applies eye-level calibration + face-blurring when from the glasses,
     /// stores the side-by-side pair in `chatCaptureStore`, and returns the exact JPEG sent to Claude.
     private func capturePreparedPhoto(mode: GazeTargetMode, modeLabel: String,
-                                      preferHighRes: Bool = false, forceIPhone: Bool = false) async -> PreparedCapture? {
-        let raw = await captureRawPhoto(highResolution: preferHighRes, forceIPhone: forceIPhone)
+                                      preferHighRes: Bool = false, forceIPhone: Bool = false, requestedSource: FrameSourceType? = nil) async -> PreparedCapture? {
+        let raw = await captureRawPhoto(highResolution: preferHighRes, forceIPhone: forceIPhone, requestedSource: requestedSource)
         guard let raw, let rawUI = UIImage(data: raw.data) else { return nil }
         guard let prepared = prepareAndRecordImage(rawUI, mode: mode, modeLabel: modeLabel, fromGlasses: raw.source == .rayBan) else { return nil }
         return PreparedCapture(data: prepared.data, image: prepared.image, captureId: prepared.captureId, source: raw.source)
@@ -1200,8 +1200,8 @@ final class SessionViewModel: ObservableObject {
         await takePhoto()
     }
 
-    private func takePhoto() async -> Data? {
-        guard let prepared = await capturePreparedPhoto(mode: .rack, modeLabel: modeManager.activeMode.name) else { return nil }
+    private func takePhoto(requestedSource: FrameSourceType? = nil) async -> Data? {
+        guard let prepared = await capturePreparedPhoto(mode: .rack, modeLabel: modeManager.activeMode.name, requestedSource: requestedSource) else { return nil }
         lastPhoto = (prepared.data, Date())
         transcript.append(TranscriptMessage(role: .system, text: "Captured view", captureId: prepared.captureId))
         return prepared.data
@@ -1211,11 +1211,11 @@ final class SessionViewModel: ObservableObject {
     /// source from separate mutable connection state afterwards (it can change mid-capture).
     /// `forceIPhone` takes a one-shot close-up from the iPhone camera even when the
     /// glasses are connected (authenticity/condition "say phone").
-    private func captureRawPhoto(highResolution: Bool = false, forceIPhone: Bool = false) async -> (data: Data, source: FrameSourceType)? {
+    private func captureRawPhoto(highResolution: Bool = false, forceIPhone: Bool = false, requestedSource: FrameSourceType? = nil) async -> (data: Data, source: FrameSourceType)? {
         refreshCameraSource()
         isCapturing = true
         defer { isCapturing = false }
-        if !forceIPhone, activeFrameSource == .rayBan {
+        if !forceIPhone, (requestedSource ?? activeFrameSource) == .rayBan {
             if !rayBanManager.isRunning { try? rayBanManager.start() }
             switch await rayBanManager.capturePhotoResult(highResolution: highResolution) {
             case .success(let data): return (data, .rayBan)
@@ -1345,10 +1345,13 @@ final class SessionViewModel: ObservableObject {
     private func executeDirectTool(name: String, input: [String: Any]) async -> DirectClaudeClient.ToolOutput {
         switch name {
         case "take_photo":
-            guard let photo = await takePhoto() else {
-                return DirectClaudeClient.ToolOutput(text: "Camera capture failed. Requested source=\(activeFrameSource). \(rayBanManager.diagnosticReport) Report only these measured states. Unknown conditions remain unknown. Offer iPhone capture explicitly if glasses capture failed.", isError: true)
+            refreshCameraSource()
+            let requested: FrameSourceType = input["source"] as? String == "glasses" ? .rayBan
+                : input["source"] as? String == "iphone" ? .iPhone : activeFrameSource
+            guard let photo = await takePhoto(requestedSource: requested) else {
+                return DirectClaudeClient.ToolOutput(text: "Camera capture failed. Requested source=\(requested). \(rayBanManager.diagnosticReport) Report only these measured states. Unknown conditions remain unknown. Offer iPhone capture explicitly if glasses capture failed.", isError: true)
             }
-            return DirectClaudeClient.ToolOutput(text: "Current image. Source=\(activeFrameSource). Capture kind=\(activeFrameSource == .rayBan ? rayBanManager.lastCaptureKind : "iPhone photo")", imageJPEG: photo)
+            return DirectClaudeClient.ToolOutput(text: "Current image. Source=\(requested). Capture kind=\(requested == .rayBan ? rayBanManager.lastCaptureKind : "iPhone photo")", imageJPEG: photo)
         case "phone_action":
             guard let kind = (input["action"] as? String).flatMap(PhoneAction.Kind.init(rawValue:)) else {
                 return DirectClaudeClient.ToolOutput(text: "Unknown action", isError: true)

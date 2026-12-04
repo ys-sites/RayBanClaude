@@ -33,7 +33,7 @@ enum GlassesCaptureFailure: Error, Equatable {
     var message: String {
         switch self {
         case .notArmed: return "Sir, the glasses camera is not armed. Shall I try again?"
-        case .streamTimeout: return "Sir, the glasses camera didn't wake up. Shall I try again?"
+        case .streamTimeout: return "Sir, the glasses capture timed out before an image arrived. Shall I try again?"
         case .sessionPausedByMeta: return "Sir, Meta paused the glasses session. Resume it and try again."
         case .hingesClosed: return "Sir, please open the glasses temples and try again."
         case .permissionMissing: return "Sir, allow camera permission in the Meta AI app."
