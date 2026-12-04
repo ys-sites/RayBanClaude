@@ -147,7 +147,7 @@ final class LikedItemsStore: ObservableObject {
 
     private func removeFiles(for item: LikedItem) {
         if let url = photoURL(for: item) { try? FileManager.default.removeItem(at: url) }
-        if let url = printURL(for: item) { try? FileManager.default.removeItem(at: url) }
+        if let url = printURL(for: item.id) { try? FileManager.default.removeItem(at: url) }
         printBlobs[item.id] = nil
     }
 
