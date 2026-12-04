@@ -48,7 +48,7 @@ struct ThriftSettings: Codable, Equatable {
     var sizeShoes: String = ""
     var platform: ResalePlatform = .ebay
     /// Scanning stops when the estimated API cost of the scan session reaches this (US dollars)
-    var costLimit: Double = 0.50
+    var costLimit: Double = 1.00
     /// Soft tick when a frame is sent
     var tickSound: Bool = false
     var brands: [ThriftBrand] = ThriftSettings.starterBrands
