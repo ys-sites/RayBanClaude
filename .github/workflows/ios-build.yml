@@ -53,8 +53,7 @@ jobs:
             -destination 'generic/platform=iOS' \
             -derivedDataPath build \
             CODE_SIGNING_ALLOWED=NO CODE_SIGNING_REQUIRED=NO CODE_SIGN_IDENTITY="" \
-            build 2>&1 | tee build.log | grep -E "error:|warning: .*deprecated|BUILD (SUCCEEDED|FAILED)" || true
-          grep -q "BUILD SUCCEEDED" build.log
+            build 2>&1 | tee build.log
 
       - name: Compiler warnings in our own code
         working-directory: ios
@@ -67,7 +66,18 @@ jobs:
         working-directory: ios
         run: grep -E -B2 -A6 "error:" build.log | head -300 || tail -200 build.log
 
-      - name: Package IPA
+      - name: Upload build logs on failure
+        if: failure()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: ios-build-logs
+          path: |
+            ios/build.log
+            ios/tests.log
+          if-no-files-found: warn
+          retention-days: 14
+
+      - name: Run iOS simulator tests
         # Geometry and orientation tests run on the simulator with the same sources.
         run: |
           cd ios
