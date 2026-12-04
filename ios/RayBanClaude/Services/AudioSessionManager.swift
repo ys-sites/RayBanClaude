@@ -206,11 +206,14 @@ final class AudioSessionManager {
     }
 
     @objc private func handleMediaReset(notification: Notification) {
-        NotificationCenter.default.post(name: .audioInterruptionBegan, object: nil)
-        do {
-            try configureForVoiceChat()
-            NotificationCenter.default.post(name: .audioInterruptionEnded, object: nil)
-        } catch { recordError("Media services recovery", error: error) }
+        DispatchQueue.main.async {
+            NotificationCenter.default.post(name: .audioInterruptionBegan, object: nil)
+            NotificationCenter.default.post(name: .hardwareMediaReset, object: nil)
+            do {
+                try self.configureForVoiceChat()
+                NotificationCenter.default.post(name: .audioInterruptionEnded, object: nil)
+            } catch { self.recordError("Media services recovery", error: error) }
+        }
     }
 
     @objc private func handleRouteChange(notification: Notification) {
@@ -241,6 +244,7 @@ final class AudioSessionManager {
 }
 
 extension Notification.Name {
+    static let hardwareMediaReset = Notification.Name("hardwareMediaReset")
     static let audioInterruptionBegan = Notification.Name("audioInterruptionBegan")
     static let audioInterruptionEnded = Notification.Name("audioInterruptionEnded")
 }

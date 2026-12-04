@@ -552,6 +552,8 @@ final class RayBanManager: NSObject, ObservableObject, FrameSource {
            Date().timeIntervalSince(latestFrameAt) <= 2,
            let frame = latestFrame, UIImage(data: frame) != nil, !Self.isNearlyBlack(frame) {
             lastCaptureKind = "Glasses video-frame fallback"
+            // A timed-out SDK photo can still arrive. Retire its camera before another request.
+            stopCamera(status: .standby)
             return frame
         }
         stopCamera(status: .standby)

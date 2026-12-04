@@ -388,6 +388,15 @@ final class SessionViewModel: ObservableObject {
             }
             .store(in: &cancellables)
 
+        NotificationCenter.default.publisher(for: .hardwareMediaReset)
+            .sink { [weak self] _ in
+                guard let self else { return }
+                self.rayBanManager.stop()
+                self.speechManager.resetAudioEngine()
+                if self.activeFrameSource == .rayBan { self.startActiveFrameSource() }
+            }
+            .store(in: &cancellables)
+
         // After a call or similar, listen for the wake word again
         NotificationCenter.default.publisher(for: .audioInterruptionEnded)
             .sink { [weak self] _ in self?.goIdle() }
@@ -597,6 +606,7 @@ final class SessionViewModel: ObservableObject {
     private func scheduleAudioAutoDisable() {
         audioSleepTask?.cancel()
         audioSleepTask = nil
+        guard !config.wakeWordEnabled || (isInBackground && !config.listenWhenLocked) else { return }
         guard !stylistScanner.isScanning, !thriftScanner.isScanning else { return }
         let delay = UInt64(conversationIdleTimeout * 1_000_000_000)
         audioSleepTask = Task { [weak self] in

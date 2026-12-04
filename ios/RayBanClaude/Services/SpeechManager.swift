@@ -174,7 +174,7 @@ final class SpeechManager: NSObject, ObservableObject {
     private var recognitionTask: SFSpeechRecognitionTask?
     /// Recording runs continuously (also with the iPhone locked) – only the recognition switches.
     /// It used to be stopped after every sentence; in the background iOS then won't let it restart.
-    private let audioEngine = AVAudioEngine()
+    private var audioEngine = AVAudioEngine()
     private let sink = RecognitionSink()
     private var tapInstalled = false
     private var languageCode: String = ClaudeConfig.defaultLanguage
@@ -218,8 +218,9 @@ final class SpeechManager: NSObject, ObservableObject {
         appleSynthesizer.delegate = self
         setLanguage(languageCode)
         // Glasses connected/disconnected, phone call, etc.: the input format changes, the recording must be set up again
-        NotificationCenter.default.addObserver(forName: .AVAudioEngineConfigurationChange, object: audioEngine, queue: .main) { [weak self] _ in
-            Task { @MainActor in self?.engineConfigurationChanged() }
+        NotificationCenter.default.addObserver(forName: .AVAudioEngineConfigurationChange, object: nil, queue: .main) { [weak self] notification in
+            guard let self, notification.object as? AVAudioEngine === self.audioEngine else { return }
+            Task { @MainActor in self.engineConfigurationChanged() }
         }
     }
 
@@ -373,6 +374,11 @@ final class SpeechManager: NSObject, ObservableObject {
             tapInstalled = false
         }
         AudioSessionManager.shared.deactivate()
+    }
+
+    func resetAudioEngine() {
+        releaseMicrophone()
+        audioEngine = AVAudioEngine()
     }
 
     /// Route or format changed – set up recording again and continue where we left off
