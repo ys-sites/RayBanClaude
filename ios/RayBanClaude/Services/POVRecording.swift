@@ -913,7 +913,7 @@ final class POVRecordingWriter: @unchecked Sendable {
                 pausedAt = nil
             }
             isFinished = true
-            return (writer, outputURL, isStarted)
+            return (self.writer, outputURL, isStarted)
         }()
         guard started, let writer, let url else {
             await discard()
