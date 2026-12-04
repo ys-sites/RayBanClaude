@@ -100,8 +100,12 @@ final class RayBanManager: NSObject, ObservableObject, FrameSource {
     @Published private(set) var lastCaptureFailure: GlassesCaptureFailure?
 
     /// Query the SDK link independently of the streaming camera's standby state.
+    /// Never touches `Wearables.shared` before the SDK configured successfully:
+    /// with no Meta credentials (e.g. the simulator/CI) `configure()` fails and
+    /// any access to `Wearables.shared` is a fatal error — so this is simply false.
     var glassesConnected: Bool {
-        Wearables.shared.devices.compactMap { Wearables.shared.deviceForIdentifier($0) }
+        guard WearablesSupport.isConfigured else { return false }
+        return Wearables.shared.devices.compactMap { Wearables.shared.deviceForIdentifier($0) }
             .contains { $0.linkState == .connected }
     }
     /// Camera start for a photo
@@ -270,6 +274,7 @@ final class RayBanManager: NSObject, ObservableObject, FrameSource {
     }
 
     func unregister() async {
+        guard WearablesSupport.isConfigured else { return }
         stop()
         do {
             try await wearables.startUnregistration()
@@ -581,6 +586,10 @@ final class RayBanManager: NSObject, ObservableObject, FrameSource {
     /// Get the started session – builds it if needed. Concurrent callers (photo and gestures)
     /// wait for the same setup so that two sessions never arise.
     private func startedSession() async -> DeviceSession? {
+        // Funnel for every session path (start, streaming, gesture session, retries):
+        // never reach the SDK when it never configured (simulator/CI without Meta
+        // credentials) — `Wearables.shared` would fatal-error there.
+        guard WearablesSupport.isConfigured else { return nil }
         if let session = deviceSession, sessionTask == nil {
             switch session.state {
             case .started:

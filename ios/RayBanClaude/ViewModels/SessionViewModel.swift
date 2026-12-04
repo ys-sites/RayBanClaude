@@ -656,6 +656,12 @@ final class SessionViewModel: ObservableObject {
             }
             return
         }
+        // Without a configured SDK there is nothing to hand the callback to —
+        // `Wearables.shared` would fatal-error (e.g. simulator/CI without Meta credentials).
+        guard WearablesSupport.isConfigured else {
+            errorMessage = "Meta SDK not available – restart the app"
+            return
+        }
         Task {
             do {
                 _ = try await Wearables.shared.handleUrl(url)
