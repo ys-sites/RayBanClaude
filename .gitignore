@@ -71,6 +71,7 @@ npm-debug.log*
 tmp/
 *.tmp
 .firecrawl/
+graphify-out/
 
 # Personal media, prompts, and generated private style profiles – never commit
 Data of me/

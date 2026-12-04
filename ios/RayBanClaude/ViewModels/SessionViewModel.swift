@@ -90,6 +90,10 @@ final class SessionViewModel: ObservableObject {
     let authenticityStore = AuthenticityStore()
     /// Per-session and daily API / cache / scan usage telemetry in CAD (Settings → Usage)
     let usageTracker = UsageTracker()
+    /// On-device "Guide me, Jarvis" visual + head-direction guidance (zero API calls)
+    let guideController = GuideMeController()
+    /// Resolves "the other one", "further left", "the green one" against the last scan list
+    private var viewResolver = CurrentViewResolver()
     private let feedbackClient = StyleFeedbackClient()
     private let quickScanClient = ThriftScanClient()
     private let closetTagger = ClosetTaggerClient()
@@ -156,6 +160,7 @@ final class SessionViewModel: ObservableObject {
         setupPhoneActions()
         setupThrift()
         setupStylist()
+        setupGuideController()
         priceStore.onLookupRecorded = { [weak self] fromCache in
             self?.usageTracker.recordPriceLookup(fromCache: fromCache)
         }
@@ -703,11 +708,26 @@ final class SessionViewModel: ObservableObject {
             await handleAuthenticityResponse(text)
             return
         }
+        // Stop guidance immediately on "stop", "found it", "got it"
+        if guideController.isGuiding {
+            let low = text.lowercased()
+            if low.contains("stop") || low.contains("found it") || low.contains("got it") || low.contains("cancel") {
+                transcript.append(TranscriptMessage(role: .user, text: text))
+                guideController.stop(silent: true)
+                announce(stylistStore.settings.polite("Splendid"))
+                return
+            }
+        }
         if let command = StylistCommand.parse(text, inStylistMode: isStylistMode),
            await handleStylistCommand(command, text: text) {
             return
         }
         if let command = ThriftCommand.parse(text), await handleThriftCommand(command, text: text) {
+            return
+        }
+        // Upgrade 8 Part B: "Which one?", "the other one", "the green one", "further left"
+        if (isStylistMode || isThriftMode), CurrentViewResolver.looksLikePointing(text),
+           await handlePointingQuery(text) {
             return
         }
         // Stylist mode: a comment about taste or fit teaches the style profile
@@ -1534,6 +1554,7 @@ final class SessionViewModel: ObservableObject {
             self?.usageTracker.recordClaude(usage, model: ClaudeOneShot.model, isScan: true)
         }
         scanner.onDeviceSkip = { [weak self] in self?.usageTracker.recordOnDeviceSkip() }
+        scanner.onViewUpdated = { [weak self] items in self?.viewResolver.update(from: items) }
         scanner.onRemark = { [weak self] remark in self?.speakStylistRemark(remark) }
         scanner.onNote = { [weak self] note in
             self?.transcript.append(TranscriptMessage(role: .system, text: "🛍 \(note)"))
@@ -1740,6 +1761,17 @@ final class SessionViewModel: ObservableObject {
             stylistStore.settings.scanSpeed = .onPause
             if stylistScanner.isScanning { stylistScanner.setEffectiveSpeed(.onPause) }
             announce(settings.polite("Switched to on pause scanning"))
+        case .guideMe:
+            await startGuideMe(query: nil)
+        case .gotIt:
+            if guideController.isGuiding {
+                guideController.stop(silent: true)
+                announce(settings.polite("Splendid"))
+            } else {
+                announce(settings.polite("Right away"))
+            }
+        case .rescan:
+            await runHighResRescan()
         }
         return true
     }
@@ -1843,16 +1875,137 @@ final class SessionViewModel: ObservableObject {
     @discardableResult
     private func applyProfileUpdates(_ updates: [ProfileUpdate], said: String, context: StyleFeedbackClient.Context?,
                                      setupAnswer: Bool) -> [String] {
-        guard !updates.isEmpty else { return [] }
         var changes: [String] = []
+        let lowerSaid = said.lowercased()
+        let isPantsContext = (context?.item.lowercased().contains("pant") == true
+            || context?.item.lowercased().contains("trouser") == true
+            || context?.item.lowercased().contains("jean") == true
+            || lowerSaid.contains("pant") || lowerSaid.contains("waist"))
         styleStore.update(setupAnswer ? "Setup answer" : "Learned from \"\(said.prefix(40))\"") { profile in
             for update in updates {
                 if let change = update.apply(to: &profile, said: said, context: context, setupAnswer: setupAnswer) {
                     changes.append(change)
+                    if update.op == .pantsWaist { profile.pantsSizeConfirmedCount += 1 }
+                }
+            }
+            // Upgrade 8 Part E: pants fit comments ("fits perfect", "too tight", "too loose") confirm/nudge pants size
+            if isPantsContext {
+                if lowerSaid.contains("fits perfect") || lowerSaid.contains("fits great") || lowerSaid.contains("perfect fit") {
+                    profile.pantsSizeConfirmedCount += 1
+                    changes.append("confirmed pants size \(profile.pantsWaist)")
+                } else if lowerSaid.contains("too tight") || lowerSaid.contains("too snug") {
+                    if let current = Int(profile.pantsWaist.filter(\.isNumber)), current < 42 {
+                        profile.pantsWaist = "\(current + 1)"
+                        changes.append("nudged pants waist to \(profile.pantsWaist)")
+                    }
+                } else if lowerSaid.contains("too loose") || lowerSaid.contains("too big") {
+                    if let current = Int(profile.pantsWaist.filter(\.isNumber)), current > 28 {
+                        profile.pantsWaist = "\(current - 1)"
+                        changes.append("nudged pants waist to \(profile.pantsWaist)")
+                    }
                 }
             }
         }
         return changes
+    }
+
+    // MARK: Upgrade 8 — Guide Me, Pointing & High-Res Rescan
+
+    private func setupGuideController() {
+        guideController.currentImage = { [weak self] in self?.rayBanManager.latestScanImage ?? self?.rayBanManager.latestImage }
+        guideController.currentYaw = { [weak self] in
+            self?.stylistScanner.detector.currentYaw() ?? self?.thriftScanner.detector.currentYaw()
+        }
+        guideController.onSpeak = { [weak self] hint in
+            guard let self, !self.speechManager.isSpeaking else { return }
+            self.transcript.append(TranscriptMessage(role: .system, text: "🧭 \(hint)"))
+            self.announce(hint, note: false)
+        }
+        guideController.onFound = { [weak self] line in
+            guard let self else { return }
+            Chime.shared.playFind()
+            self.transcript.append(TranscriptMessage(role: .system, text: "🧭 \(line)"))
+            self.announce(line, note: false)
+        }
+        guideController.onStopped = { [weak self] line in
+            guard let self else { return }
+            self.transcript.append(TranscriptMessage(role: .system, text: "🧭 \(line)"))
+            self.announce(line, note: false)
+        }
+    }
+
+    private func startGuideMe(query: String?) async {
+        guard let target = stylistScanner.guideTarget(matching: query) else {
+            announce("I haven't spotted a flagged item to guide you back to yet, sir.")
+            return
+        }
+        if activeFrameSource == .rayBan, rayBanManager.isRegistered, !rayBanManager.isRunning {
+            _ = await rayBanManager.beginScanning(detector: stylistScanner.detector, lowFrameRate: true)
+        }
+        let opening = guideController.start(target: target)
+        transcript.append(TranscriptMessage(role: .system, text: "🧭 Guiding to \(target.title): \(opening)"))
+        announce(opening, note: false)
+    }
+
+    private func handlePointingQuery(_ text: String) async -> Bool {
+        let resolution = viewResolver.resolve(text)
+        switch resolution {
+        case .matched(let handle, let confirmation):
+            transcript.append(TranscriptMessage(role: .user, text: text))
+            if let entry = stylistScanner.seenItem(forKey: handle.key) {
+                let spoken = "\(confirmation) " + StylistScanner.standoutRemark(
+                    for: entry, present: true, settings: stylistStore.settings,
+                    profile: styleStore.profile,
+                    verdict: entry.evidence.map { ev in
+                        PriceVerdict.Result(call: entry.verdictCall ?? .maybe, reason: entry.verdictReason ?? "", evidence: ev)
+                    }
+                )
+                transcript.append(TranscriptMessage(role: .assistant, text: spoken))
+                announce(spoken, note: false)
+                return true
+            }
+            return false
+        case .notFound(let reply):
+            transcript.append(TranscriptMessage(role: .user, text: text))
+            transcript.append(TranscriptMessage(role: .assistant, text: reply))
+            announce(reply, note: false)
+            return true
+        case .needsFreshCenterFrame:
+            // Fall through to sendDirect with a fresh center-focused photo
+            return false
+        }
+    }
+
+    /// Part D: "Rescan" / "look again" — captures 2 fresh frames at 1024 px and gives a fuller read of every item in view
+    private func runHighResRescan() async {
+        guard config.hasDirectKey else {
+            announce("Rescanning needs your Claude API key under Settings, No PC, sir.")
+            return
+        }
+        guard !isProcessing else { return }
+        let frame1 = await photoForQuestion()
+        try? await Task.sleep(nanoseconds: 350_000_000)
+        let frame2 = await photoForQuestion()
+        // Pick the sharper of the two fresh frames (at full 1024 px in DirectClaudeClient)
+        let bestData: Data?
+        if let d1 = frame1, let d2 = frame2,
+           let i1 = UIImage(data: d1), let i2 = UIImage(data: d2),
+           let s1 = GrayThumbnail(i1, side: GrayThumbnail.sharpnessSide)?.sharpness,
+           let s2 = GrayThumbnail(i2, side: GrayThumbnail.sharpnessSide)?.sharpness {
+            bestData = s2 > s1 ? d2 : d1
+        } else {
+            bestData = frame1 ?? frame2
+        }
+        guard let bestData else {
+            announce("I couldn't get a clear fresh frame, sir.")
+            return
+        }
+        isProcessing = true
+        goIdle()
+        await sendDirect(
+            text: "Rescan this view closely. Give a concise fuller read of the main items in view: fabric, condition, visible size (compared to my sizes), and honest labeled price.",
+            image: bestData
+        )
     }
 
     private func addStylistUsage(_ usage: DirectClaudeClient.Usage) {

@@ -116,8 +116,13 @@ struct StylistSettingsSection: View {
             Picker("Unprompted remarks", selection: $store.settings.talkativeness) {
                 ForEach(Talkativeness.allCases) { Text($0.label).tag($0) }
             }
-            Toggle("Include resale prices in Stylist scan", isOn: $store.settings.includeResaleInStylist)
-            if store.settings.includeResaleInStylist {
+            Picker("Mention prices", selection: $store.settings.mentionPrices) {
+                ForEach(PriceMentionPolicy.allCases) { Text($0.label).tag($0) }
+            }
+            .onChange(of: store.settings.mentionPrices) { _, policy in
+                store.settings.includeResaleInStylist = (policy != .never)
+            }
+            if store.settings.mentionPrices != .never {
                 Stepper(value: $store.settings.searchScore, in: StylistSettings.searchScoreRange, step: 0.05) {
                     LabeledContent("Price-check items scoring", value: String(format: "%.2f+", store.settings.searchScore))
                 }

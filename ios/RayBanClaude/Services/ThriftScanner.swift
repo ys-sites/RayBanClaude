@@ -122,6 +122,8 @@ final class PauseDetector: @unchecked Sendable {
     private let lock = NSLock()
     private var lastHeadMovement: TimeInterval = 0
     private var lastMotionSample: TimeInterval = 0
+    /// Integrated head yaw angle (radians) from glasses gyroscope – used by "Guide me, Jarvis"
+    private var yawRadians: Double = 0
     private var lastPictureMovement: TimeInterval = 0
     private var lastThumbnailAt: TimeInterval = 0
     private var previous: GrayThumbnail?
@@ -149,6 +151,7 @@ final class PauseDetector: @unchecked Sendable {
         lastHeadMovement = t
         lastPictureMovement = t
         lastMotionSample = 0
+        yawRadians = 0
         lastThumbnailAt = 0
         previous = nil
         previousAcceleration = nil
@@ -159,8 +162,12 @@ final class PauseDetector: @unchecked Sendable {
         guard gyro != nil || acceleration != nil else { return }
         let t = now
         lock.lock(); defer { lock.unlock() }
+        let dt = lastMotionSample > 0 ? min(max(t - lastMotionSample, 0), 0.25) : 0
         var moving = false
-        if let gyro, (gyro * gyro).sum().squareRoot() > gyroThreshold { moving = true }
+        if let gyro {
+            if (gyro * gyro).sum().squareRoot() > gyroThreshold { moving = true }
+            if dt > 0 { yawRadians += Double(gyro.y) * dt }
+        }
         if let acceleration {
             if let previousAcceleration {
                 let change = acceleration - previousAcceleration
@@ -201,6 +208,13 @@ final class PauseDetector: @unchecked Sendable {
         // Either signal is enough: the IMU reacts faster, the picture covers IMU values the
         // thresholds misjudge (the SDK does not document their units)
         return (max(headStill, pictureStill), usesMotion)
+    }
+
+    /// Approximate head yaw direction in radians if IMU motion samples arrived recently; nil otherwise.
+    func currentYaw() -> Double? {
+        lock.lock(); defer { lock.unlock() }
+        guard lastMotionSample > 0, now - lastMotionSample < 5.0 else { return nil }
+        return yawRadians
     }
 }
 

@@ -80,11 +80,16 @@ struct StyleProfile: Codable, Equatable {
     /// The summary stays concise for cached prompts
     private static let maxSummaryLength = 1_650
 
-    var sizeTops = ""
+    var sizeTops = "M (fitted) / L (relaxed)"
     var sizeJacket = ""
-    var pantsWaist = ""
+    var pantsWaist = "32"
     var pantsInseam = ""
+    /// Pants size starts uncertain ("still learning your pants size") until confirmed twice by feedback
+    var pantsSizeConfirmedCount = 0
     var sizeShoes = ""
+    var isPantsSizeConfirmed: Bool { pantsSizeConfirmedCount >= Self.settleCount }
+    /// Flaw tolerances learned from user comments ("I don't mind pilling", "stain comes out easy")
+    var flawTolerances: [LearnedTerm] = []
     var fitTops: FitPreference = .unset
     var fitPants: FitPreference = .unset
     var fitJackets: FitPreference = .unset
@@ -199,7 +204,9 @@ struct StyleProfile: Codable, Equatable {
         var sizes: [String] = []
         if !sizeTops.isEmpty { sizes.append("tops \(sizeTops)") }
         if !sizeJacket.isEmpty { sizes.append("jacket \(sizeJacket)") }
-        if !pantsSize.isEmpty { sizes.append("pants \(pantsSize)") }
+        if !pantsSize.isEmpty {
+            sizes.append("pants \(pantsSize)" + (isPantsSizeConfirmed ? "" : " (tentative, still learning)"))
+        }
         if !sizeShoes.isEmpty { sizes.append("shoes \(sizeShoes)") }
         if !sizes.isEmpty { lines.append("Sizes: " + sizes.joined(separator: ", ") + ".") }
         var fits: [String] = []
@@ -280,7 +287,9 @@ extension StyleProfile {
         sizeJacket = try c.decodeIfPresent(String.self, forKey: .sizeJacket) ?? d.sizeJacket
         pantsWaist = try c.decodeIfPresent(String.self, forKey: .pantsWaist) ?? d.pantsWaist
         pantsInseam = try c.decodeIfPresent(String.self, forKey: .pantsInseam) ?? d.pantsInseam
+        pantsSizeConfirmedCount = try c.decodeIfPresent(Int.self, forKey: .pantsSizeConfirmedCount) ?? d.pantsSizeConfirmedCount
         sizeShoes = try c.decodeIfPresent(String.self, forKey: .sizeShoes) ?? d.sizeShoes
+        flawTolerances = try c.decodeIfPresent([LearnedTerm].self, forKey: .flawTolerances) ?? []
         fitTops = (try? c.decodeIfPresent(FitPreference.self, forKey: .fitTops)) ?? d.fitTops
         fitPants = (try? c.decodeIfPresent(FitPreference.self, forKey: .fitPants)) ?? d.fitPants
         fitJackets = (try? c.decodeIfPresent(FitPreference.self, forKey: .fitJackets)) ?? d.fitJackets
@@ -552,6 +561,20 @@ enum Talkativeness: String, Codable, CaseIterable, Identifiable {
     var louder: Talkativeness { self == .quiet ? .normal : .chatty }
 }
 
+/// When Jarvis mentions resale prices in Stylist & Thrift remarks (Upgrade 8, Part A)
+enum PriceMentionPolicy: String, Codable, CaseIterable, Identifiable {
+    case always, whenWorthIt, never
+
+    var id: String { rawValue }
+    var label: String {
+        switch self {
+        case .always: return "Always"
+        case .whenWorthIt: return "Only when worth it"
+        case .never: return "Never"
+        }
+    }
+}
+
 struct StylistSettings: Codable, Equatable {
     var address: StylistAddress = .sir
     var firstName = ""
@@ -560,8 +583,9 @@ struct StylistSettings: Codable, Equatable {
     /// Items scoring at least this get a deeper check
     var searchScore = 0.75
     var searchCap = 15
-    /// Off by default: focus on standout style, fabric and fit rather than resale prices unless asked
-    var includeResaleInStylist = false
+    /// On by default (Upgrade 8): Jarvis mentions both standout style/quality AND honest labeled price
+    var includeResaleInStylist = true
+    var mentionPrices: PriceMentionPolicy = .always
     /// Kokoro voice of the persona ("" = the normal voice)
     var voice: String = KokoroVoiceOption.stylistDefaultId
 
@@ -612,6 +636,7 @@ extension StylistSettings {
         searchScore = try c.decodeIfPresent(Double.self, forKey: .searchScore) ?? d.searchScore
         searchCap = try c.decodeIfPresent(Int.self, forKey: .searchCap) ?? d.searchCap
         includeResaleInStylist = try c.decodeIfPresent(Bool.self, forKey: .includeResaleInStylist) ?? d.includeResaleInStylist
+        mentionPrices = (try? c.decodeIfPresent(PriceMentionPolicy.self, forKey: .mentionPrices)) ?? d.mentionPrices
         voice = try c.decodeIfPresent(String.self, forKey: .voice) ?? d.voice
     }
 }
