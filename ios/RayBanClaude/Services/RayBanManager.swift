@@ -1036,7 +1036,7 @@ final class RayBanManager: NSObject, ObservableObject, FrameSource {
                 }
             }
             // Don't touch anything while a photo is coming over Bluetooth – otherwise it drops out again
-            while self?.photoWaiter != nil, !Task.isCancelled {
+            while self?.photoRequest.id != nil, !Task.isCancelled {
                 try? await Task.sleep(nanoseconds: pollInterval)
             }
             guard !Task.isCancelled, let self else { return }
