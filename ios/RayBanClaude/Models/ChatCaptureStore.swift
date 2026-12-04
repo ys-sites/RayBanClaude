@@ -66,22 +66,27 @@ final class ChatCaptureStore: ObservableObject {
     /// Never stores un-blurred images: runs `PrivacyImageProcessor.sanitizeForStorage` first.
     /// When `sentJPEG` is provided, the crop file is that exact API payload, not a re-encode.
     @discardableResult
+    /// Records a captured pair into chat history. `sourceLabel` is required – a missing
+    /// label must never be silently claimed to be the glasses (see TranscriptView fallbacks).
+    /// Returns nil when privacy processing fails, so the caller stores nothing unsafe.
+    @discardableResult
     func record(
         fullImage: UIImage,
         cropImage: UIImage,
         gazeBox: CGRect,
         rollAppliedDegrees: Double,
         modeLabel: String,
-        sourceLabel: String = "👓 Glasses",
+        sourceLabel: String,
         wasClampedHard: Bool,
         usedFullFrameFallback: Bool = false,
         addToRecentStrip: Bool = false,
         calibrationVerified: Bool = false,
         sentJPEG: Data? = nil
-    ) -> ChatCaptureItem {
+    ) -> ChatCaptureItem? {
         let id = UUID()
-        let safeFull = PrivacyImageProcessor.sanitizeForStorage(ImageTools.normalizedUp(fullImage), requireBlur: true)
-        let safeCrop = PrivacyImageProcessor.sanitizeForStorage(ImageTools.normalizedUp(cropImage), requireBlur: true)
+        // Privacy: fail safely – never persist an unsafe unblurred image as a fallback
+        guard let safeFull = PrivacyImageProcessor.sanitizeForStorageOrNil(ImageTools.normalizedUp(fullImage)),
+              let safeCrop = PrivacyImageProcessor.sanitizeForStorageOrNil(ImageTools.normalizedUp(cropImage)) else { return nil }
 
         let fullName = "\(id.uuidString)-full.jpg"
         let cropName = "\(id.uuidString)-crop.jpg"

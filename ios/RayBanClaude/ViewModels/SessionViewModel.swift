@@ -168,6 +168,15 @@ final class SessionViewModel: ObservableObject {
     private var pendingFrameSource: FrameSourceType?
     /// Which camera a live scan is running on (nil = no live scan running)
     private var liveScanSource: FrameSourceType?
+    /// Chat-image source label for the camera a live scan is running on.
+    /// "Unknown source" when no scan is running – never silently claim glasses.
+    private var liveScanSourceLabel: String {
+        switch liveScanSource {
+        case .iPhone: return "📱 iPhone"
+        case .rayBan: return "👓 Glasses"
+        case nil: return "Unknown source"
+        }
+    }
     /// Feeds iPhone viewfinder frames to a live-scan pause detector (phone-only scans)
     private var phoneScanPumpTask: Task<Void, Never>?
     /// One-shot: the next close-up comes from the iPhone camera even though the
@@ -1067,7 +1076,8 @@ final class SessionViewModel: ObservableObject {
     /// and updates the Settings "Last scan crop" preview.
     private func prepareAndRecordImage(_ rawUI: UIImage, mode: GazeTargetMode, modeLabel: String,
                                        fromGlasses: Bool) -> (data: Data, image: UIImage, captureId: UUID)? {
-        let rawUI = PrivacyImageProcessor.sanitizeForStorage(ImageTools.normalizedUp(rawUI), requireBlur: true)
+        // Privacy: fail safely – a photo that cannot be privacy-checked is never sent or stored
+        guard let rawUI = PrivacyImageProcessor.sanitizeForStorageOrNil(ImageTools.normalizedUp(rawUI)) else { return nil }
         let result: GazeCropResult
         if fromGlasses {
             result = ImageTools.prepareEyeLevel(
@@ -1086,10 +1096,11 @@ final class SessionViewModel: ObservableObject {
                 rollAppliedDegrees: 0
             )
         }
-        let safeCrop = PrivacyImageProcessor.sanitizeForStorage(result.cropped, requireBlur: true)
+        guard let safeCrop = PrivacyImageProcessor.sanitizeForStorageOrNil(result.cropped),
+              let safeFull = PrivacyImageProcessor.sanitizeForStorageOrNil(result.originalOriented) else { return nil }
         guard let jpeg = ImageTools.jpeg(safeCrop, maxEdge: 1024, quality: 0.78) else { return nil }
         calibrationStore.recordLastScan(
-            full: PrivacyImageProcessor.sanitizeForStorage(result.originalOriented, requireBlur: true),
+            full: safeFull,
             crop: safeCrop,
             gazeBox: result.normalizedBox,
             clampedHard: result.wasClampedHard
@@ -1107,6 +1118,7 @@ final class SessionViewModel: ObservableObject {
             calibrationVerified: calibrationStore.calibration.isVerified,
             sentJPEG: jpeg
         )
+        guard let record else { return nil }
         return (jpeg, safeCrop, record.id)
     }
 
@@ -1128,21 +1140,27 @@ final class SessionViewModel: ObservableObject {
         var captureId: UUID?
         if let frame = referenceFrame {
             let result = ImageTools.prepareEyeLevel(frame, mode: .rack, calibration: updated, headRollDegrees: nil)
-            calibrationStore.recordLastScan(
-                full: PrivacyImageProcessor.sanitizeForStorage(result.originalOriented, requireBlur: true),
-                crop: PrivacyImageProcessor.sanitizeForStorage(result.cropped, requireBlur: true),
-                gazeBox: result.normalizedBox,
-                clampedHard: result.wasClampedHard
-            )
-            captureId = chatCaptureStore.record(
-                fullImage: result.originalOriented,
-                cropImage: result.cropped,
-                gazeBox: result.normalizedBox,
-                rollAppliedDegrees: result.rollAppliedDegrees,
-                modeLabel: "Calibration",
-                wasClampedHard: result.wasClampedHard,
-                calibrationVerified: updated.isVerified
-            ).id
+            // Privacy: fail safely – skip the chat record when the reference frame
+            // cannot be privacy-checked (the calibration itself is still saved)
+            if let safeFull = PrivacyImageProcessor.sanitizeForStorageOrNil(result.originalOriented),
+               let safeCrop = PrivacyImageProcessor.sanitizeForStorageOrNil(result.cropped) {
+                calibrationStore.recordLastScan(
+                    full: safeFull,
+                    crop: safeCrop,
+                    gazeBox: result.normalizedBox,
+                    clampedHard: result.wasClampedHard
+                )
+                captureId = chatCaptureStore.record(
+                    fullImage: result.originalOriented,
+                    cropImage: result.cropped,
+                    gazeBox: result.normalizedBox,
+                    rollAppliedDegrees: result.rollAppliedDegrees,
+                    modeLabel: "Calibration",
+                    sourceLabel: "👓 Glasses",
+                    wasClampedHard: result.wasClampedHard,
+                    calibrationVerified: updated.isVerified
+                )?.id
+            }
         }
         transcript.append(TranscriptMessage(
             role: .assistant,
@@ -1586,7 +1604,8 @@ final class SessionViewModel: ObservableObject {
         scanner.apiKey = { [weak self] in self?.config.anthropicAPIKey ?? "" }
         scanner.lookupPrice = { [weak self] brand, item, size, photo in
             guard let self else { return PriceLookupBundle() }
-            return await self.priceStore.lookupPrice(brand: brand, item: item, size: size, image: photo)
+            // Scanner hit photos are already eye-level crops – do not crop them again
+            return await self.priceStore.lookupPrice(brand: brand, item: item, size: size, image: photo, alreadyCroppedImage: true)
         }
         scanner.identifyWithVision = { [weak self] photo in
             guard let self else { return nil }
@@ -1608,18 +1627,24 @@ final class SessionViewModel: ObservableObject {
         scanner.onDeviceSkip = { [weak self] in self?.usageTracker.recordOnDeviceSkip() }
         scanner.onScanPrepared = { [weak self] eyeLevel, usedFallback in
             guard let self else { return }
-            self.calibrationStore.recordLastScan(
-                full: PrivacyImageProcessor.sanitizeForStorage(eyeLevel.originalOriented, requireBlur: true),
-                crop: PrivacyImageProcessor.sanitizeForStorage(eyeLevel.cropped, requireBlur: true),
-                gazeBox: eyeLevel.normalizedBox,
-                clampedHard: eyeLevel.wasClampedHard
-            )
+            // Privacy: fail safely – skip the last-scan preview when the frame
+            // cannot be privacy-checked (the chat record below fails safely on its own)
+            if let safeFull = PrivacyImageProcessor.sanitizeForStorageOrNil(eyeLevel.originalOriented),
+               let safeCrop = PrivacyImageProcessor.sanitizeForStorageOrNil(eyeLevel.cropped) {
+                self.calibrationStore.recordLastScan(
+                    full: safeFull,
+                    crop: safeCrop,
+                    gazeBox: eyeLevel.normalizedBox,
+                    clampedHard: eyeLevel.wasClampedHard
+                )
+            }
             self.chatCaptureStore.record(
                 fullImage: eyeLevel.originalOriented,
                 cropImage: eyeLevel.cropped,
                 gazeBox: eyeLevel.normalizedBox,
                 rollAppliedDegrees: eyeLevel.rollAppliedDegrees,
                 modeLabel: "Thrift",
+                sourceLabel: self.liveScanSourceLabel,
                 wasClampedHard: eyeLevel.wasClampedHard,
                 usedFullFrameFallback: usedFallback,
                 addToRecentStrip: true,
@@ -1763,10 +1788,11 @@ final class SessionViewModel: ObservableObject {
                 gazeBox: eye.normalizedBox,
                 rollAppliedDegrees: eye.rollAppliedDegrees,
                 modeLabel: "Thrift",
+                sourceLabel: liveScanSourceLabel,
                 wasClampedHard: eye.wasClampedHard,
                 usedFullFrameFallback: hit.usedFullFrameFallback,
                 calibrationVerified: calibrationStore.calibration.isVerified
-            ).id
+            )?.id
         }
         transcript.append(TranscriptMessage(role: .assistant,
             text: "🏷 \(result.say)" + (tag.isEmpty ? "" : " (\(tag))"),
@@ -1937,7 +1963,7 @@ final class SessionViewModel: ObservableObject {
                 if thriftScanner.isScanning { thriftScanner.addUsage(firstUsage) }
                 if stylistScanner.isScanning { stylistScanner.addUsage(firstUsage) }
                 if let r = res, (r.brand.isEmpty || r.confidence < 0.65),
-                   let hints = await priceStore.identifyWithVision(image: snapped), !hints.isEmpty,
+                   let hints = await priceStore.identifyWithVision(image: snapped, alreadyCropped: true), !hints.isEmpty,
                    let (refined, extra) = try? await quickScanClient.scan(image: snapped, systemPrompt: prompt,
                                                                           apiKey: config.anthropicAPIKey,
                                                                           visualHints: hints.promptHint, useGazeCrop: false) {
@@ -1962,7 +1988,8 @@ final class SessionViewModel: ObservableObject {
             return
         }
 
-        let bundle = await priceStore.lookupPrice(brand: brand, item: item, size: "", image: photo)
+        // `photo` is already an eye-level crop (scan hit photo or fresh capture) – do not crop it again
+        let bundle = await priceStore.lookupPrice(brand: brand, item: item, size: "", image: photo, alreadyCroppedImage: true)
         let liked: LikedMatch?
         if let photo {
             let snapshot = likedStore.snapshotForMatching()
@@ -2046,7 +2073,8 @@ final class SessionViewModel: ObservableObject {
         scanner.apiKey = { [weak self] in self?.config.anthropicAPIKey ?? "" }
         scanner.lookupPrice = { [weak self] brand, item, size, photo in
             guard let self else { return PriceLookupBundle() }
-            return await self.priceStore.lookupPrice(brand: brand, item: item, size: size, image: photo)
+            // Scanner hit photos are already eye-level crops – do not crop them again
+            return await self.priceStore.lookupPrice(brand: brand, item: item, size: size, image: photo, alreadyCroppedImage: true)
         }
         scanner.identifyWithVision = { [weak self] photo in
             guard let self else { return nil }
@@ -2068,18 +2096,24 @@ final class SessionViewModel: ObservableObject {
         scanner.onDeviceSkip = { [weak self] in self?.usageTracker.recordOnDeviceSkip() }
         scanner.onScanPrepared = { [weak self] eyeLevel, usedFallback in
             guard let self else { return }
-            self.calibrationStore.recordLastScan(
-                full: PrivacyImageProcessor.sanitizeForStorage(eyeLevel.originalOriented, requireBlur: true),
-                crop: PrivacyImageProcessor.sanitizeForStorage(eyeLevel.cropped, requireBlur: true),
-                gazeBox: eyeLevel.normalizedBox,
-                clampedHard: eyeLevel.wasClampedHard
-            )
+            // Privacy: fail safely – skip the last-scan preview when the frame
+            // cannot be privacy-checked (the chat record below fails safely on its own)
+            if let safeFull = PrivacyImageProcessor.sanitizeForStorageOrNil(eyeLevel.originalOriented),
+               let safeCrop = PrivacyImageProcessor.sanitizeForStorageOrNil(eyeLevel.cropped) {
+                self.calibrationStore.recordLastScan(
+                    full: safeFull,
+                    crop: safeCrop,
+                    gazeBox: eyeLevel.normalizedBox,
+                    clampedHard: eyeLevel.wasClampedHard
+                )
+            }
             self.chatCaptureStore.record(
                 fullImage: eyeLevel.originalOriented,
                 cropImage: eyeLevel.cropped,
                 gazeBox: eyeLevel.normalizedBox,
                 rollAppliedDegrees: eyeLevel.rollAppliedDegrees,
                 modeLabel: "Stylist",
+                sourceLabel: self.liveScanSourceLabel,
                 wasClampedHard: eyeLevel.wasClampedHard,
                 usedFullFrameFallback: usedFallback,
                 addToRecentStrip: true,
@@ -2300,11 +2334,12 @@ final class SessionViewModel: ObservableObject {
                     gazeBox: eye.normalizedBox,
                     rollAppliedDegrees: eye.rollAppliedDegrees,
                     modeLabel: "Stylist",
+                    sourceLabel: liveScanSourceLabel,
                     wasClampedHard: eye.wasClampedHard,
                     usedFullFrameFallback: seen.usedFullFrameFallback,
                     calibrationVerified: calibrationStore.calibration.isVerified
                 )
-                pendingStylistRemarkCaptureId = cap.id
+                pendingStylistRemarkCaptureId = cap?.id
             }
         }
 
@@ -3068,7 +3103,10 @@ final class SessionViewModel: ObservableObject {
         guard config.hasDirectKey else {
             return "Add your Claude API key in Settings → No PC first."
         }
-        let image = PrivacyImageProcessor.sanitizeForStorage(ImageTools.normalizedUp(image), requireBlur: true)
+        // Privacy: fail safely – never catalog a photo that cannot be privacy-checked
+        guard let image = PrivacyImageProcessor.sanitizeForStorageOrNil(ImageTools.normalizedUp(image)) else {
+            return "That photo couldn't be privacy-checked — try again."
+        }
         if !alreadyPrepared, let prepared = prepareAndRecordImage(image, mode: .closeUp, modeLabel: "Closet", fromGlasses: false) {
             transcript.append(TranscriptMessage(role: .system, text: "Closet photo", captureId: prepared.captureId))
         }
@@ -3221,19 +3259,30 @@ final class SessionViewModel: ObservableObject {
             finishAuthenticityCheck()
             return
         }
+        let low = text.lowercased()
+        if low.contains("phone") {
+            // One-shot: this close-up comes from the iPhone camera even though
+            // the glasses are connected ("use your phone camera for this one, then say phone")
+            preferPhoneCloseUp = true
+        }
         if !StylistCommand.isSkip(text) {
-            let wantPhone = !rayBanManager.glassesConnected
-            guard let prepared = await capturePreparedPhoto(mode: .closeUp, modeLabel: "Authenticity", preferHighRes: true) else {
+            let prepared = await capturePreparedPhoto(mode: .closeUp, modeLabel: "Authenticity", preferHighRes: true, forceIPhone: preferPhoneCloseUp)
+            preferPhoneCloseUp = false
+            guard let prepared else {
                 askInterview("I couldn't capture that close-up, sir. Try again or say skip.")
                 return
             }
             if let index = transcript.indices.last { transcript[index].captureId = prepared.captureId }
             let image = prepared.image
             // Blur gate: close-up stitching requires high sharpness; prompt iPhone camera if soft
-            if !wantPhone,
-               let detail = GrayThumbnail(image, side: GrayThumbnail.sharpnessSide),
+            let wantPhone = prepared.source == .iPhone
+            if let detail = GrayThumbnail(image, side: GrayThumbnail.sharpnessSide),
                detail.sharpness < AuthenticityClient.minCloseUpSharpness {
-                askInterview("That shot is too blurry for stitching, sir. Use your phone camera for this one, then say phone.")
+                if wantPhone {
+                    askInterview("That close-up is still too soft, sir. Hold the phone steady and try again, or say skip.")
+                } else {
+                    askInterview("That shot is too blurry for stitching, sir. Use your phone camera for this one, then say phone.")
+                }
                 return
             }
             do {
@@ -3313,19 +3362,29 @@ final class SessionViewModel: ObservableObject {
             finishConditionInspection()
             return
         }
+        if low.contains("phone") {
+            // One-shot: this close-up comes from the iPhone camera even though
+            // the glasses are connected ("use your phone camera for this one, then say phone")
+            preferPhoneCloseUp = true
+        }
         var flawAlert: String?
         if !StylistCommand.isSkip(text) {
-            let wantPhone = !rayBanManager.glassesConnected
-            guard let prepared = await capturePreparedPhoto(mode: .closeUp, modeLabel: "Condition", preferHighRes: true) else {
+            let prepared = await capturePreparedPhoto(mode: .closeUp, modeLabel: "Condition", preferHighRes: true, forceIPhone: preferPhoneCloseUp)
+            preferPhoneCloseUp = false
+            guard let prepared else {
                 askInterview("I couldn't capture that view, sir. Try again or say skip.")
                 return
             }
             if let index = transcript.indices.last { transcript[index].captureId = prepared.captureId }
             let safeImage = prepared.image
-            if !wantPhone,
-               let detail = GrayThumbnail(safeImage, side: GrayThumbnail.sharpnessSide),
+            let wantPhone = prepared.source == .iPhone
+            if let detail = GrayThumbnail(safeImage, side: GrayThumbnail.sharpnessSide),
                detail.sharpness < AuthenticityClient.minCloseUpSharpness {
-                askInterview("That close-up is a touch soft, sir. Hold steady or use your phone camera and say phone.")
+                if wantPhone {
+                    askInterview("That close-up is still a touch soft, sir. Hold the phone steady and try again, or say skip.")
+                } else {
+                    askInterview("That close-up is a touch soft, sir. Hold steady or use your phone camera and say phone.")
+                }
                 return
             }
             if let itemId = conditionItemId {

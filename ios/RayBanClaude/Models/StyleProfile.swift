@@ -972,12 +972,15 @@ enum ImageTools {
         )
         let levelled = abs(rollCorrection) > 0.01 ? rotateLevel(upright, degrees: rollCorrection) : upright
         let gaze = calibration.gazePoint(for: mode)
+        // Close-ups are capped at 60% so a tag or stitching detail stays readable
+        // even when the wide eye-level crop is set to 78–80%.
+        let fraction = mode == .closeUp ? min(calibration.cropFraction, 0.60) : calibration.cropFraction
         let (window, clampedHard) = CameraCalibration.gazeWindowRect(
             gaze: gaze,
-            fraction: calibration.cropFraction,
+            fraction: fraction,
             fullWidth: calibration.wideEyeLevel
         )
-        let cropped = cropGaze(levelled, gaze: gaze, fraction: calibration.cropFraction, fullWidth: calibration.wideEyeLevel)
+        let cropped = cropGaze(levelled, gaze: gaze, fraction: fraction, fullWidth: calibration.wideEyeLevel)
         return GazeCropResult(
             originalOriented: levelled,
             cropped: cropped,

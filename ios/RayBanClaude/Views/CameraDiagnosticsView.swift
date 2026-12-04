@@ -19,9 +19,14 @@ struct CameraDiagnosticsView: View {
                         let capture = await viewModel.rayBanManager.capturePhotoResult()
                         switch capture {
                         case .success(let data):
-                            if let raw = UIImage(data: data) {
-                                image = PrivacyImageProcessor.sanitizeForStorage(ImageTools.normalizedUp(raw), requireBlur: true)
+                            // Privacy: fail safely – show nothing when the test image
+                            // cannot be privacy-checked, instead of the unblurred frame
+                            if let raw = UIImage(data: data),
+                               let safe = PrivacyImageProcessor.sanitizeForStorageOrNil(ImageTools.normalizedUp(raw)) {
+                                image = safe
                                 result = String(format: "%.2f seconds · %d × %d · orientation %d", Date().timeIntervalSince(began), raw.cgImage?.width ?? 0, raw.cgImage?.height ?? 0, raw.imageOrientation.rawValue)
+                            } else {
+                                result = "Privacy check failed – test image not shown"
                             }
                         case .failure(let failure):
                             result = String(format: "%.2f seconds · ", Date().timeIntervalSince(began)) + String(describing: failure) + "\n" + failure.message

@@ -105,7 +105,7 @@ struct TranscriptView: View {
                                             .clipShape(RoundedRectangle(cornerRadius: 6, style: .continuous))
                                     }
                                     VStack(alignment: .leading, spacing: 2) {
-                                        Text("\(item.sourceLabel ?? "👓 Glasses") · \(item.modeLabel)")
+                                        Text("\(item.sourceLabel ?? "Unknown source") · \(item.modeLabel)")
                                             .font(.hudMono(9, weight: .semibold))
                                             .foregroundStyle(Color.hudInk)
                                         Text(item.eyeLevelOK ? "eye level ✓" : "check ⚠️")
@@ -255,7 +255,7 @@ struct CapturePairThumbnail: View {
                     }
                 }
                 HStack(spacing: 6) {
-                    Text("\(item.sourceLabel ?? "👓 Glasses") · \(item.modeLabel)")
+                    Text("\(item.sourceLabel ?? "Unknown source") · \(item.modeLabel)")
                         .font(.hudMono(9, weight: .semibold))
                         .foregroundStyle(Color.hudMuted)
                     Text("·").foregroundStyle(Color.hudMuted)
@@ -333,7 +333,7 @@ private struct CaptureDetailPage: View {
                     .font(.hudMono(11))
                     .foregroundStyle(Color.hudMuted)
                 Text("·").foregroundStyle(Color.hudMuted)
-                Text("\(item.sourceLabel ?? "👓 Glasses") · \(item.modeLabel)")
+                Text("\(item.sourceLabel ?? "Unknown source") · \(item.modeLabel)")
                     .font(.hudMono(11, weight: .semibold))
                     .foregroundStyle(Color.hudInk)
                 Spacer()

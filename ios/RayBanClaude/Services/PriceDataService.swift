@@ -58,7 +58,9 @@ final class PriceDataStore: ObservableObject {
     /// Runs a real price lookup for an already-flagged item or "price check" request.
     /// Uses session + 7-day disk cache first; respects per-session caps and 4-second timeout.
     /// Privacy: only brand, item, size and photo are sent – never profile, contacts, calendar or location.
-    func lookupPrice(brand: String, item: String, size: String = "", image: UIImage? = nil) async -> PriceLookupBundle {
+    /// `alreadyCroppedImage`: the photo is already an eye-level crop (live-scan hit photo),
+    /// so it must not be gaze-cropped a second time.
+    func lookupPrice(brand: String, item: String, size: String = "", image: UIImage? = nil, alreadyCroppedImage: Bool = false) async -> PriceLookupBundle {
         let current = settings
         guard current.hasAnyPriceSource else { return PriceLookupBundle() }
 
@@ -80,7 +82,7 @@ final class PriceDataStore: ObservableObject {
 
         let croppedJPEG: Data?
         if allowEbay, let image, let faceSafe = PrivacyImageProcessor.sanitizeForExternalAPI(image) {
-            croppedJPEG = PriceDataService.gazeCroppedJPEG(faceSafe)
+            croppedJPEG = PriceDataService.gazeCroppedJPEG(faceSafe, alreadyCropped: alreadyCroppedImage)
         } else {
             croppedJPEG = nil
         }
@@ -101,11 +103,13 @@ final class PriceDataStore: ObservableObject {
 
     /// Optional Google Cloud Vision Web Detection – called only when enabled and brand confidence is low.
     /// Skips frames with clearly visible faces that cannot be cropped cleanly to the garment.
-    func identifyWithVision(image: UIImage) async -> VisionWebHints? {
+    /// `alreadyCropped`: the photo is already an eye-level crop, so it must not be
+    /// gaze-cropped a second time.
+    func identifyWithVision(image: UIImage, alreadyCropped: Bool = false) async -> VisionWebHints? {
         let current = settings
         guard current.canUseGoogleVision, visionCalls < current.visionCap else { return nil }
         guard let faceSafe = PrivacyImageProcessor.sanitizeForExternalAPI(image),
-              let jpeg = PriceDataService.gazeCroppedJPEG(faceSafe, maxEdge: 640, quality: 0.7) else { return nil }
+              let jpeg = PriceDataService.gazeCroppedJPEG(faceSafe, maxEdge: 640, quality: 0.7, alreadyCropped: alreadyCropped) else { return nil }
         visionCalls += 1
         return await service.webDetection(imageJPEG: jpeg, apiKey: current.googleVisionAPIKey)
     }
@@ -644,7 +648,10 @@ actor PriceDataService {
     }
 
     /// Crops around the calibrated eye-level rack gaze point (respecting orientation) and scales for fast upload.
-    nonisolated static func gazeCroppedJPEG(_ image: UIImage, maxEdge: CGFloat = 512, quality: CGFloat = 0.65) -> Data? {
+    /// `alreadyCropped` skips the gaze crop (just scales/encodes) for photos that are
+    /// already an eye-level crop — cropping one again would throw away most of the frame.
+    nonisolated static func gazeCroppedJPEG(_ image: UIImage, maxEdge: CGFloat = 512, quality: CGFloat = 0.65, alreadyCropped: Bool = false) -> Data? {
+        guard !alreadyCropped else { return ImageTools.jpeg(image, maxEdge: maxEdge, quality: quality) }
         let cal = CameraCalibration.currentSnapshot()
         let cropped = ImageTools.cropGaze(image, gaze: cal.rackGaze, fraction: max(cal.cropFraction, 0.70))
         return ImageTools.jpeg(cropped, maxEdge: maxEdge, quality: quality)

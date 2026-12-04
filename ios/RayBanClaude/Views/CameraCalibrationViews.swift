@@ -217,6 +217,7 @@ struct CameraCalibrationSettingsView: View {
         Section {
             Toggle("Roll correction", isOn: $store.calibration.rollCorrectionEnabled)
             Toggle("Show last scan crop", isOn: $store.calibration.showLastScanCrop)
+            Toggle("Wide eye-level view (full lens width)", isOn: $store.calibration.wideEyeLevel)
 
             VStack(alignment: .leading, spacing: 4) {
                 LabeledContent("Vertical view coverage", value: "\(Int((store.calibration.cropFraction * 100).rounded()))%")
@@ -242,7 +243,7 @@ struct CameraCalibrationSettingsView: View {
         } header: {
             HUDLabel("Fine-tune")
         } footer: {
-            Text("Adjust the rack and close-up gaze windows. Crop size applies to both distances.")
+            Text("Adjust the rack and close-up gaze windows. Close-up crops are capped at 60% so tags stay readable; the wide view keeps the full lens width.")
         }
     }
 
