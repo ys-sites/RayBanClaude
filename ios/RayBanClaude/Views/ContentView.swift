@@ -1027,6 +1027,7 @@ struct RayBanLayer: View {
             }
         }
     }
+    }
 
     /// Glasses icon inside a stationary lens made of hairlines
     private var lens: some View {
