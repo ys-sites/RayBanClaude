@@ -40,6 +40,8 @@ final class PriceDataStore: ObservableObject {
     @Published private(set) var visionCalls = 0
 
     let service = PriceDataService()
+    /// Fired after a lookup resolves: true = served free from 7-day cache, false = live API call
+    var onLookupRecorded: ((Bool) -> Void)?
 
     init() {
         settings = PriceDataSettings.load()
@@ -64,6 +66,7 @@ final class PriceDataStore: ObservableObject {
         guard !key.isEmpty else { return PriceLookupBundle() }
 
         if let cached = await service.cached(for: key) {
+            onLookupRecorded?(true)
             return cached
         }
 
@@ -73,6 +76,7 @@ final class PriceDataStore: ObservableObject {
 
         if allowSoldFetch { soldFetchCalls += 1 }
         if allowEbay { ebayCalls += 1 }
+        onLookupRecorded?(false)
 
         let croppedJPEG: Data?
         if allowEbay, let image, let faceSafe = PrivacyImageProcessor.sanitizeForExternalAPI(image) {

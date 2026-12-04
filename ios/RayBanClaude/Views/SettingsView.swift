@@ -179,7 +179,11 @@ struct SettingsView: View {
                 Toggle("Automatic when the PC is unreachable", isOn: $viewModel.config.directFallback)
             }
             Toggle("Web search (weather, opening hours …)", isOn: $viewModel.config.webSearchEnabled)
-            LabeledContent("This session", value: sessionCostText)
+            NavigationLink {
+                UsageView(tracker: viewModel.usageTracker)
+            } label: {
+                LabeledContent("Usage", value: usageSummaryText)
+            }
             if let url = URL(string: "https://console.anthropic.com/settings/keys") {
                 Link(destination: url) { Label("Create an API key at Anthropic", systemImage: "key") }
             }
@@ -190,13 +194,13 @@ struct SettingsView: View {
         }
     }
 
-    private var sessionCostText: String {
-        let questions = viewModel.sessionQuestions
-        let count = "\(questions) question\(questions == 1 ? "" : "s")"
-        guard let cost = viewModel.sessionUsage.estimatedCost(model: viewModel.sessionModel) else {
-            return "\(count) · price unknown for this model"
+    private var usageSummaryText: String {
+        let s = viewModel.usageTracker.session
+        let cad = String(format: "CA$%.2f", s.costCAD)
+        if let rate = s.cacheHitRate {
+            return "\(cad) · cache \(Int((rate * 100).rounded()))%"
         }
-        return "\(count) · about $\(String(format: "%.2f", cost))"
+        return "\(s.claudeCalls) calls · \(cad)"
     }
 
     // MARK: - Memory

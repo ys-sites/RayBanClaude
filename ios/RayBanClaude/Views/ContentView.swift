@@ -189,6 +189,9 @@ struct ContentView: View {
     private var cameraLayer: some View {
         if DemoMode.isActive {
             DemoSceneView()
+        } else if scenePhase != .active {
+            // Lower screen work when backgrounded or locked: skip live preview rendering
+            Color.hudBackground
         } else if viewModel.activeFrameSource == .iPhone {
             CameraPreviewView(session: viewModel.cameraManager.captureSession)
         } else {

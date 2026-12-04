@@ -32,6 +32,14 @@ final class RayBanManager: NSObject, ObservableObject, FrameSource {
 
     @Published private(set) var latestFrame: Data?
     @Published private(set) var latestImage: UIImage?
+    /// Non-published latest frame for live scanners – zero SwiftUI redraws when the screen is off/backgrounded
+    private(set) var latestScanImage: UIImage?
+    /// Updated from SwiftUI scenePhase: skips live preview UI work unless the app is actively in the foreground
+    var isForeground: Bool = true {
+        didSet {
+            if !isForeground { latestImage = nil }
+        }
+    }
     @Published private(set) var isRunning: Bool = false
     @Published private(set) var connectionStatus: FrameSourceStatus = .disconnected
     @Published private(set) var frameCount: Int = 0
@@ -119,9 +127,15 @@ final class RayBanManager: NSObject, ObservableObject, FrameSource {
     /// For photos only: according to Meta, `hvc1` also delivers with the iPhone locked (background) – `raw` only in the foreground.
     /// Medium resolution spares Bluetooth and battery; the photos themselves still arrive at 1440×1080.
     private let photoStreamConfig = StreamConfiguration(videoCodec: .hvc1, resolution: .medium, frameRate: 15)
-    /// Live scan: 7 fps is plenty to notice a pause and spares battery and Bluetooth
-    private let scanStreamConfig = StreamConfiguration(videoCodec: .hvc1, resolution: .medium, frameRate: 7)
-    private var streamConfig: StreamConfiguration { scanning ? scanStreamConfig : photoStreamConfig }
+    /// Live scan (On pause): 2 fps is the lowest Meta DAT rate that still detects pauses and saves major glasses battery
+    private let lowPowerScanStreamConfig = StreamConfiguration(videoCodec: .hvc1, resolution: .medium, frameRate: 2)
+    /// Live scan (Continuous): 7 fps keeps up with walking rack-to-rack
+    private let continuousScanStreamConfig = StreamConfiguration(videoCodec: .hvc1, resolution: .medium, frameRate: 7)
+    private var scanLowFrameRate = true
+    private var streamConfig: StreamConfiguration {
+        guard scanning else { return photoStreamConfig }
+        return scanLowFrameRate ? lowPowerScanStreamConfig : continuousScanStreamConfig
+    }
     /// Receives video frames and head motion for the scanner (thread-safe, used from SDK threads)
     private let scanTap = ScanTap()
     private var motion: Motion?
@@ -276,10 +290,11 @@ final class RayBanManager: NSObject, ObservableObject, FrameSource {
     // MARK: - Thrift live scan
 
     /// Keep the camera on for the live scan. Uses the running camera if there is one (a restart on the
-    /// same session can fail, Meta issue #260), otherwise starts it at 7 fps.
-    func beginScanning(detector: PauseDetector) async -> Bool {
+    /// same session can fail, Meta issue #260), otherwise starts at 2 fps (On pause) or 7 fps (Continuous).
+    func beginScanning(detector: PauseDetector, lowFrameRate: Bool = true) async -> Bool {
         guard isArmed else { return false }
         scanning = true
+        scanLowFrameRate = lowFrameRate
         motionFailed = false
         scanTap.set(detector)
         idleStopTask?.cancel()
@@ -638,15 +653,21 @@ final class RayBanManager: NSObject, ObservableObject, FrameSource {
             }
         }.store(in: streamTokens)
 
+        let isScanStream = scanning
         stream.videoFramePublisher.listen { [weak self, gate, scanTap] frame in
             // Conversion off the main thread, only the result goes to the UI
             guard let image = frame.makeUIImage() else { return }
             scanTap.frame(image)
-            let jpeg = gate.jpegIfDue(image)
+            // During live scan we consume UIImage directly; skip redundant 1-second JPEG encoding
+            let jpeg = isScanStream ? nil : gate.jpegIfDue(image)
             Task { @MainActor [weak self] in
                 guard let self, self.camera === cam else { return }
-                self.latestImage = image
-                self.frameCount += 1
+                self.latestScanImage = image
+                // Lower screen work: skip live preview updates unless the app is actively in the foreground
+                if self.isForeground {
+                    self.latestImage = image
+                    self.frameCount += 1
+                }
                 if let jpeg { self.latestFrame = jpeg }
             }
         }.store(in: streamTokens)
@@ -747,6 +768,7 @@ final class RayBanManager: NSObject, ObservableObject, FrameSource {
         isRunning = false
         latestFrame = nil
         latestImage = nil
+        latestScanImage = nil
         connectionStatus = status
     }
 

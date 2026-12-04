@@ -555,7 +555,7 @@ enum Talkativeness: String, Codable, CaseIterable, Identifiable {
 struct StylistSettings: Codable, Equatable {
     var address: StylistAddress = .sir
     var firstName = ""
-    var scanSpeed: ScanSpeed = .continuous
+    var scanSpeed: ScanSpeed = .onPause
     var talkativeness: Talkativeness = .normal
     /// Items scoring at least this get a deeper check
     var searchScore = 0.75
@@ -873,6 +873,21 @@ enum ImageTools {
     /// Downscale to `maxEdge` (long edge) and encode as JPEG
     static func jpeg(_ image: UIImage, maxEdge: CGFloat, quality: CGFloat) -> Data? {
         scaled(image, maxEdge: maxEdge).jpegData(compressionQuality: quality)
+    }
+
+    /// Crops to the center region (`fraction` of width & height, default 60%) so scans send fewer
+    /// image tokens with better detail on tags and the garment directly in view.
+    static func cropCenter(_ image: UIImage, fraction: CGFloat = 0.60) -> UIImage {
+        let clamped = min(max(fraction, 0.2), 1.0)
+        guard clamped < 0.99, let cgImage = cgImage(of: image) else { return image }
+        let w = CGFloat(cgImage.width)
+        let h = CGFloat(cgImage.height)
+        guard w > 64, h > 64 else { return image }
+        let cw = (w * clamped).rounded()
+        let ch = (h * clamped).rounded()
+        let rect = CGRect(x: ((w - cw) / 2).rounded(), y: ((h - ch) / 2).rounded(), width: cw, height: ch)
+        guard let cropped = cgImage.cropping(to: rect) else { return image }
+        return UIImage(cgImage: cropped, scale: image.scale, orientation: image.imageOrientation)
     }
 
     static func scaled(_ image: UIImage, maxEdge: CGFloat) -> UIImage {

@@ -61,6 +61,41 @@ struct GrayThumbnail: Sendable {
     }
 }
 
+/// Rolling 20-second thumbnail deduplicator: skips near-duplicate frames for at least 20 seconds
+/// per item (not just the single last frame) so looking away and back at the same rack stays free.
+struct RecentFrameMemory {
+    private struct Entry {
+        let thumb: GrayThumbnail
+        let uptime: TimeInterval
+    }
+
+    private var entries: [Entry] = []
+    private let window: TimeInterval
+    private let maxEntries: Int
+
+    init(window: TimeInterval = 20.0, maxEntries: Int = 24) {
+        self.window = window
+        self.maxEntries = maxEntries
+    }
+
+    mutating func reset() { entries.removeAll() }
+
+    mutating func containsSimilar(to thumb: GrayThumbnail, threshold: Double, now: TimeInterval) -> Bool {
+        prune(now: now)
+        return entries.contains { thumb.difference(to: $0.thumb) < threshold }
+    }
+
+    mutating func record(_ thumb: GrayThumbnail, now: TimeInterval) {
+        prune(now: now)
+        entries.append(Entry(thumb: thumb, uptime: now))
+        if entries.count > maxEntries { entries.removeFirst(entries.count - maxEntries) }
+    }
+
+    private mutating func prune(now: TimeInterval) {
+        entries.removeAll { now - $0.uptime > window }
+    }
+}
+
 /// Rolling sharpness tracker: compares the current frame's sharpness against recent frames so
 /// autofocus hunting or momentary blur right after stopping is skipped for a crisper frame.
 struct SharpnessWindow {
@@ -101,6 +136,8 @@ final class PauseDetector: @unchecked Sendable {
     private let pictureThreshold: Double = 9
     /// IMU counts as live if a sample arrived this recently
     private let motionLiveWindow: TimeInterval = 1.0
+    /// Picture frames count as fresh within this window (supports 2 fps battery-saving stream)
+    private let pictureFreshWindow: TimeInterval = 1.6
     /// Thumbnails are not needed more often than this
     private let thumbnailInterval: TimeInterval = 0.12
 
@@ -158,8 +195,8 @@ final class PauseDetector: @unchecked Sendable {
         let t = now
         let usesMotion = lastMotionSample > 0 && t - lastMotionSample < motionLiveWindow
         let headStill = usesMotion ? t - lastHeadMovement : 0
-        // Without fresh thumbnails the picture says nothing
-        let pictureFresh = lastThumbnailAt > 0 && t - lastThumbnailAt < motionLiveWindow
+        // Without fresh thumbnails the picture says nothing (1.6 s accommodates 2 fps low-power streaming)
+        let pictureFresh = lastThumbnailAt > 0 && t - lastThumbnailAt < pictureFreshWindow
         let pictureStill = pictureFresh ? t - lastPictureMovement : 0
         // Either signal is enough: the IMU reacts faster, the picture covers IMU values the
         // thresholds misjudge (the SDK does not document their units)
@@ -241,16 +278,41 @@ struct ThriftScanResult: Equatable {
 /// Stateless one-shot scan: no history, no tools, no memory. Fixed cached system prompt + one image.
 struct ThriftScanClient {
     static let model = "claude-haiku-5-5"
-    private static let maxTokens = 120
+    private static let maxTokens = 150
+    private static let retryMaxTokens = 260
     private static let endpoint = URL(string: "https://api.anthropic.com/v1/messages")
     private static let imageEdge: CGFloat = 768
     private static let jpegQuality: CGFloat = 0.6
 
     enum ScanError: Error { case badResponse(Int), offline }
 
+    /// - Parameters:
+    ///   - cropCenter: send only the center 60% first for fewer image tokens and sharper tag detail
     /// - Returns: the parsed result (nil if the reply was not valid JSON) and the token usage
-    func scan(image: UIImage, systemPrompt: String, apiKey: String, visualHints: String? = nil) async throws -> (ThriftScanResult?, DirectClaudeClient.Usage) {
-        guard let endpoint = Self.endpoint, let jpeg = Self.encode(image) else { throw ScanError.badResponse(0) }
+    func scan(image: UIImage, systemPrompt: String, apiKey: String,
+              visualHints: String? = nil, cropCenter: Bool = true) async throws -> (ThriftScanResult?, DirectClaudeClient.Usage) {
+        let prepared = cropCenter ? ImageTools.cropCenter(image, fraction: 0.60) : image
+        guard let endpoint = Self.endpoint, let jpeg = Self.encode(prepared) else { throw ScanError.badResponse(0) }
+        let (text, usage) = try await sendOnce(jpeg: jpeg, systemPrompt: systemPrompt, apiKey: apiKey,
+                                               visualHints: visualHints, maxTokens: Self.maxTokens, endpoint: endpoint)
+        if let result = ThriftScanResult.parse(text) {
+            return (result, usage)
+        }
+        // Retry once at a higher token cap if the reply was cut off or unparseable
+        var totalUsage = usage
+        if let (retryText, retryUsage) = try? await sendOnce(jpeg: jpeg, systemPrompt: systemPrompt, apiKey: apiKey,
+                                                             visualHints: visualHints, maxTokens: Self.retryMaxTokens, endpoint: endpoint) {
+            totalUsage.add(retryUsage)
+            let retryResult = ThriftScanResult.parse(retryText)
+            if retryResult == nil { print("[Thrift] Could not parse the scan reply: \(retryText.prefix(200))") }
+            return (retryResult, totalUsage)
+        }
+        print("[Thrift] Could not parse the scan reply: \(text.prefix(200))")
+        return (nil, totalUsage)
+    }
+
+    private func sendOnce(jpeg: Data, systemPrompt: String, apiKey: String, visualHints: String?,
+                          maxTokens: Int, endpoint: URL) async throws -> (String, DirectClaudeClient.Usage) {
         // Mixed-type JSON pieces need explicit types in Swift
         let system: [[String: Any]] = [
             ["type": "text", "text": systemPrompt, "cache_control": ["type": "ephemeral"]],
@@ -269,7 +331,7 @@ struct ThriftScanClient {
         let message: [String: Any] = ["role": "user", "content": content]
         let body: [String: Any] = [
             "model": Self.model,
-            "max_tokens": Self.maxTokens,
+            "max_tokens": maxTokens,
             // Thinking would use up the tiny token budget – a scan is a quick yes/no
             "thinking": ["type": "disabled"],
             // Explicit cache breakpoint on the fixed system prompt only (the image changes every time)
@@ -301,9 +363,7 @@ struct ThriftScanClient {
         let text = (json["content"] as? [[String: Any]] ?? [])
             .compactMap { $0["type"] as? String == "text" ? $0["text"] as? String : nil }
             .joined()
-        let result = ThriftScanResult.parse(text)
-        if result == nil { print("[Thrift] Could not parse the scan reply: \(text.prefix(200))") }
-        return (result, usage)
+        return (text, usage)
     }
 
     private static func encode(_ image: UIImage) -> Data? {
@@ -326,7 +386,7 @@ struct ThriftScanClient {
 @MainActor
 final class ThriftScanner: ObservableObject {
     enum StopReason {
-        case user, timeLimit, costLimit, glassesFolded, glassesOff, cameraUnavailable, modeChanged
+        case user, timeLimit, costLimit, idleTimeout, glassesFolded, glassesOff, cameraUnavailable, modeChanged
 
         /// Shown in the transcript
         var note: String {
@@ -334,6 +394,7 @@ final class ThriftScanner: ObservableObject {
             case .user: return "Thrift mode off"
             case .timeLimit: return "Thrift mode off – 30 minutes are up"
             case .costLimit: return "Thrift mode off – session cost limit reached"
+            case .idleTimeout: return "Thrift mode paused – camera released after 60 s without a scan or question"
             case .glassesFolded: return "Thrift mode off – glasses folded"
             case .glassesOff: return "Thrift mode off – glasses taken off"
             case .cameraUnavailable: return "Thrift mode off – glasses camera not available"
@@ -381,11 +442,14 @@ final class ThriftScanner: ObservableObject {
     var onStop: ((StopReason) -> Void)?
     var onFrameSent: (() -> Void)?
     var onCalendarCheck: (() -> Void)?
+    var onClaudeUsage: ((DirectClaudeClient.Usage) -> Void)?
+    var onDeviceSkip: (() -> Void)?
 
     private var loop: Task<Void, Never>?
     private var startedAt = Date()
+    private var lastActivityAt = Date()
     private var lastRequestAt: TimeInterval = 0
-    private var lastAnalyzed: GrayThumbnail?
+    private var recentFrames = RecentFrameMemory(window: 20.0)
     private var busy = false
     private var announced: [String: Date] = [:]
     private var cameraMissingSince: Date?
@@ -394,6 +458,8 @@ final class ThriftScanner: ObservableObject {
     private let pauseNeeded: TimeInterval = 0.8
     private let minRequestGap: TimeInterval = 2.5
     private let maxDuration: TimeInterval = 30 * 60
+    /// Release the glasses camera stream after 60 s without a scan or question to save battery
+    private let idleReleaseWindow: TimeInterval = 60
     private let repeatWindow: TimeInterval = 120
     private let minConfidence = 0.7
     /// Below this average brightness (0–255) the frame is too dark
@@ -414,8 +480,9 @@ final class ThriftScanner: ObservableObject {
         scanCount = 0
         usage = DirectClaudeClient.Usage()
         startedAt = Date()
+        lastActivityAt = startedAt
         lastRequestAt = 0
-        lastAnalyzed = nil
+        recentFrames.reset()
         lastHit = nil
         lastScan = nil
         announced = [:]
@@ -439,10 +506,15 @@ final class ThriftScanner: ObservableObject {
         onStop?(reason)
     }
 
-    /// Questions asked while scanning count towards the session cost too
+    /// Questions asked while scanning count towards the session cost and keep the idle timer fresh
     func addUsage(_ extra: DirectClaudeClient.Usage) {
+        lastActivityAt = Date()
         usage.add(extra)
         checkCostLimit()
+    }
+
+    func recordActivity() {
+        lastActivityAt = Date()
     }
 
     private func checkCostLimit() {
@@ -451,16 +523,21 @@ final class ThriftScanner: ObservableObject {
 
     private func tick() {
         guard isScanning else { return }
-        if Date().timeIntervalSince(startedAt) >= maxDuration {
+        let wallNow = Date()
+        if wallNow.timeIntervalSince(startedAt) >= maxDuration {
             stop(.timeLimit)
+            return
+        }
+        if !busy, wallNow.timeIntervalSince(lastActivityAt) >= idleReleaseWindow {
+            stop(.idleTimeout)
             return
         }
         if cameraRunning() {
             cameraMissingSince = nil
         } else {
-            let since = cameraMissingSince ?? Date()
+            let since = cameraMissingSince ?? wallNow
             cameraMissingSince = since
-            if Date().timeIntervalSince(since) > cameraGrace { stop(.cameraUnavailable) }
+            if wallNow.timeIntervalSince(since) > cameraGrace { stop(.cameraUnavailable) }
             return
         }
         onCalendarCheck?()
@@ -471,41 +548,79 @@ final class ThriftScanner: ObservableObject {
               let image = currentImage(),
               let compare = GrayThumbnail(image, side: GrayThumbnail.compareSide),
               let detail = GrayThumbnail(image, side: GrayThumbnail.sharpnessSide) else { return }
-        // Still the same item as last time, too dark or soft/autofocus-hunting → no request
-        if let lastAnalyzed, compare.difference(to: lastAnalyzed) < sameItemThreshold { return }
+        // Near-duplicate frame within the last 20 s, too dark, or soft/autofocus-hunting → free skip
+        if recentFrames.containsSimilar(to: compare, threshold: sameItemThreshold, now: now) { return }
         guard compare.brightness >= minBrightness,
               sharpnessWindow.recordAndCheck(detail.sharpness, floor: minSharpness) else { return }
 
-        lastAnalyzed = compare
+        recentFrames.record(compare, now: now)
         lastRequestAt = now
         busy = true
-        scanCount += 1
-        onFrameSent?()
         let current = self.settings()
         let market = self.marketplace()
         let prompt = current.scanPrompt(marketplace: market)
         let key = self.apiKey()
+        let matcher = BrandMatcher(flags: current.flagBrands.map(\.name), skips: current.skipBrands.map(\.name))
         Task { [weak self] in
             guard let self else { return }
+            // 1. Free on-device Apple Vision OCR gate on the center 60% first
+            let centerCrop = ImageTools.cropCenter(image, fraction: 0.60)
+            let (ocrHits, ocrTag) = await Task.detached(priority: .utility) {
+                let lines = TextSpotter.lines(in: centerCrop)
+                return (matcher.hits(in: lines), TagReader.inspect(lines: lines, profile: StyleProfile()))
+            }.value
+            guard self.isScanning else {
+                self.busy = false
+                return
+            }
+            let hasSkip = ocrHits.contains { $0.isSkip }
+            let hasPositive = ocrHits.contains { !$0.isSkip } || ocrTag.isVintageOrigin || !ocrTag.premiumFabrics.isEmpty
+            if hasSkip && !hasPositive {
+                // Confirmed skip-list brand on-device – don't call Claude at all
+                self.busy = false
+                self.onDeviceSkip?()
+                return
+            }
+
+            self.lastActivityAt = Date()
+            self.scanCount += 1
+            self.onFrameSent?()
             do {
-                let (firstResult, firstUsage) = try await self.client.scan(image: image, systemPrompt: prompt, apiKey: key)
-                var result = firstResult
+                // 2. Send center 60% crop first (fewer image tokens, sharper tag detail)
+                let (cropResult, firstUsage) = try await self.client.scan(image: image, systemPrompt: prompt,
+                                                                          apiKey: key, cropCenter: true)
+                var result = cropResult
                 self.usage.add(firstUsage)
+                self.onClaudeUsage?(firstUsage)
+
+                // Fall back to full frame ONLY if the center crop found nothing
+                if self.isScanning, (result == nil || (result?.hit == false && result?.item.isEmpty == true)) {
+                    if let (fullResult, fullUsage) = try? await self.client.scan(image: image, systemPrompt: prompt,
+                                                                                 apiKey: key, cropCenter: false) {
+                        self.usage.add(fullUsage)
+                        self.onClaudeUsage?(fullUsage)
+                        if let fullResult { result = fullResult }
+                    }
+                }
+
                 // Optional Google Cloud Vision brand fallback when Claude can't identify the brand confidently
                 if let r = result, r.brand.isEmpty || r.confidence < 0.65,
                    !r.item.isEmpty,
                    let vision = self.identifyWithVision,
                    let hints = await vision(image), !hints.isEmpty, self.isScanning {
                     if let (refined, extra) = try? await self.client.scan(image: image, systemPrompt: prompt,
-                                                                          apiKey: key, visualHints: hints.promptHint) {
+                                                                          apiKey: key, visualHints: hints.promptHint,
+                                                                          cropCenter: true) {
                         self.usage.add(extra)
+                        self.onClaudeUsage?(extra)
                         if let refined { result = refined }
                     }
                 }
                 self.busy = false
                 guard self.isScanning else { return }
                 if let result {
-                    await self.evaluate(result, photo: image, settings: current, marketplace: market)
+                    await self.evaluate(result, photo: image, detectedSize: ocrTag.size ?? "",
+                                        settings: current, marketplace: market)
                 }
                 self.checkCostLimit()
             } catch {
@@ -515,7 +630,8 @@ final class ThriftScanner: ObservableObject {
         }
     }
 
-    private func evaluate(_ rawResult: ThriftScanResult, photo: UIImage, settings: ThriftSettings, marketplace: PriceMarketplace) async {
+    private func evaluate(_ rawResult: ThriftScanResult, photo: UIImage, detectedSize: String,
+                          settings: ThriftSettings, marketplace: PriceMarketplace) async {
         var result = rawResult
         let liked = await matchLiked?(photo)
         let effectiveConfidence = liked != nil ? min(1.0, result.confidence + 0.12) : result.confidence
@@ -525,12 +641,14 @@ final class ThriftScanner: ObservableObject {
 
         guard (result.hit || liked != nil), effectiveConfidence >= minConfidence,
               !result.item.isEmpty, !settings.isSkipBrand(result.brand) else { return }
+        // Skip price lookup if Claude's estimate is clearly below minimum resale
+        if let range = claudeRange, range.high < Double(settings.minResale), liked == nil { return }
         if let est = result.resaleEstimate, est < Double(settings.minResale), liked == nil { return }
         if let previous = announced[result.key], Date().timeIntervalSince(previous) < repeatWindow { return }
 
-        // Real price data lookup (eBay Browse + SoldFetch, cached 7 days, 4s timeout) for flagged items only
+        // Real price data lookup (eBay Browse + SoldFetch, cached 7 days per brand+item+size, 4s timeout)
         let bundle = (lookupPrice != nil && !result.brand.isEmpty)
-            ? await lookupPrice!(result.brand, result.item, "", photo)
+            ? await lookupPrice!(result.brand, result.item, detectedSize, photo)
             : PriceLookupBundle()
 
         guard isScanning else { return }

@@ -227,9 +227,10 @@ final class LikedItemsStore: ObservableObject {
                 for (id, image) in toEmbed {
                     if let blob = Self.computePrintBlob(for: image) { built.append((id, blob)) }
                 }
+                let results = built
                 await MainActor.run { [weak self] in
                     guard let self else { return }
-                    for (id, blob) in built where self.items.contains(where: { $0.id == id }) {
+                    for (id, blob) in results where self.items.contains(where: { $0.id == id }) {
                         self.printBlobs[id] = blob
                         if let url = self.printURL(for: id) {
                             try? blob.write(to: url, options: [.atomic, .completeFileProtection])

@@ -88,6 +88,8 @@ final class SessionViewModel: ObservableObject {
     let closetStore = ClosetStore()
     /// Editable risky-brand list for guided "Is it real?" red-flag check
     let authenticityStore = AuthenticityStore()
+    /// Per-session and daily API / cache / scan usage telemetry in CAD (Settings → Usage)
+    let usageTracker = UsageTracker()
     private let feedbackClient = StyleFeedbackClient()
     private let quickScanClient = ThriftScanClient()
     private let closetTagger = ClosetTaggerClient()
@@ -154,6 +156,9 @@ final class SessionViewModel: ObservableObject {
         setupPhoneActions()
         setupThrift()
         setupStylist()
+        priceStore.onLookupRecorded = { [weak self] fromCache in
+            self?.usageTracker.recordPriceLookup(fromCache: fromCache)
+        }
         memory.onChange = { [weak self] in self?.syncMemory() }
         if DemoMode.isActive {
             loadDemo()
@@ -465,6 +470,7 @@ final class SessionViewModel: ObservableObject {
     /// Locked or in your pocket: with pocket mode the app keeps listening through the glasses
     /// (background audio), otherwise it releases the microphone. Back in the foreground it resumes.
     func scenePhaseChanged(_ phase: ScenePhase) {
+        rayBanManager.isForeground = (phase == .active)
         switch phase {
         case .background:
             if !config.listenWhenLocked {
@@ -675,6 +681,9 @@ final class SessionViewModel: ObservableObject {
     }
 
     private func handleUserSpeech(_ text: String) async {
+        // Any spoken question/command resets the 60 s idle camera release timer
+        thriftScanner.recordActivity()
+        stylistScanner.recordActivity()
         // Open approval or follow-up question? Then "yes"/"no" is the answer to it.
         if let request = pendingPermission, let allow = Self.interpretYesNo(text) {
             await answerPermission(request, allow: allow)
@@ -798,10 +807,10 @@ final class SessionViewModel: ObservableObject {
         do {
             // Optional local calendar outfit/timing context (today & tomorrow only; never sent to price APIs)
             let calendarBlock = calendarProvider.chatContextBlock(for: text) ?? ""
-            let effectiveQuestion = calendarBlock + text
             // If the user asks a wardrobe/style question from any mode, automatically supply the Jarvis Stylist + Closet prompt
+            let usesStylist = isStylistMode || (!isThriftMode && (Self.isWardrobePlanningQuestion(text) || Self.isStyleItemQuestion(text)))
             let effectiveMode: VisionMode
-            if !isStylistMode && !isThriftMode && (Self.isWardrobePlanningQuestion(text) || Self.isStyleItemQuestion(text)) {
+            if usesStylist && !isStylistMode {
                 effectiveMode = VisionMode.makeStylist(prompt: StylistPrompts.chat(
                     settings: stylistStore.settings,
                     thrift: thriftStore.settings,
@@ -812,15 +821,42 @@ final class SessionViewModel: ObservableObject {
             } else {
                 effectiveMode = promptMode
             }
+
+            // Escalate from Haiku 5.5 to Sonnet 5.5 ONLY on "think harder" or a price decision above the user's budget
+            let activeTagPrice = stylistScanner.currentItem()?.item.tagPrice ?? thriftScanner.lastScan?.result.tagPrice
+            let escalateSonnet = Self.shouldEscalateToSonnet(text: text, budget: styleStore.profile.budgetPerItem,
+                                                             activeTagPrice: activeTagPrice)
+            var options = DirectClaudeClient.RequestOptions()
+            if escalateSonnet {
+                options.modelOverride = "claude-sonnet-5-5"
+                options.shortAnswer = false
+                transcript.append(TranscriptMessage(role: .system, text: "⚡ Escalated to Claude Sonnet 5.5"))
+            } else {
+                options.shortAnswer = usesStylist || isThriftMode
+            }
+            // Prompt caching order: stable rules + cheat sheet first, frozen profile snapshot second, dynamic context last
+            var dynamicPrefix = calendarBlock
+            if usesStylist {
+                options.stableModeRules = StylistPrompts.chatStable(settings: stylistStore.settings, thrift: thriftStore.settings)
+                options.profileSummary = styleStore.profile.summary
+                let closet = closetStore.compactSummary
+                if !closet.isEmpty { dynamicPrefix += "[Owned closet:\n\(closet)]\n" }
+            } else if isThriftMode {
+                options.stableModeRules = thriftStore.settings.chatPrompt(marketplace: priceStore.settings.marketplace)
+            }
+            let effectiveQuestion = dynamicPrefix + text
+
             let answer = try await directClient.ask(effectiveQuestion, image: image, mode: effectiveMode, config: config,
-                                                    memory: config.memoryEnabled ? memory.texts : nil) { [weak self] name, input in
+                                                    memory: config.memoryEnabled ? memory.texts : nil,
+                                                    options: options) { [weak self] name, input in
                 await self?.executeDirectTool(name: name, input: input)
                     ?? DirectClaudeClient.ToolOutput(text: "App not available", isError: true)
             }
             transcript.append(TranscriptMessage(role: .assistant, text: answer.text, toolCalls: answer.toolsUsed))
             sessionQuestions += 1
             sessionUsage.add(answer.usage)
-            sessionModel = config.directModel
+            sessionModel = answer.model
+            usageTracker.recordClaude(answer.usage, model: answer.model, isScan: false)
             if thriftScanner.isScanning { thriftScanner.addUsage(answer.usage) }
             if stylistScanner.isScanning { stylistScanner.addUsage(answer.usage) }
             finishProcessing()
@@ -829,6 +865,27 @@ final class SessionViewModel: ObservableObject {
             errorMessage = error.localizedDescription
             finishProcessing()
         }
+    }
+
+    /// Escalate to Sonnet only when the user says "think harder" or asks about a price above their budget
+    private static func shouldEscalateToSonnet(text: String, budget: Int, activeTagPrice: Double?) -> Bool {
+        let lower = text.lowercased()
+        if lower.contains("think harder") || lower.contains("deep think") || lower.contains("use sonnet") {
+            return true
+        }
+        guard budget > 0 else { return false }
+        let isDecision = lower.contains("buy") || lower.contains("worth") || lower.contains("price") || lower.contains("should i")
+        if isDecision, let tag = activeTagPrice, tag > Double(budget) { return true }
+        // Check for an explicit dollar figure in a buying question (e.g. "is this worth $180?")
+        if isDecision, let regex = try? NSRegularExpression(pattern: "\\$\\s*(\\d+(?:\\.\\d+)?)") {
+            let range = NSRange(lower.startIndex..., in: lower)
+            for match in regex.matches(in: lower, range: range) {
+                if let r = Range(match.range(at: 1), in: lower), let amount = Double(lower[r]), amount > Double(budget) {
+                    return true
+                }
+            }
+        }
+        return false
     }
 
     private func executeDirectTool(name: String, input: [String: Any]) async -> DirectClaudeClient.ToolOutput {
@@ -1089,7 +1146,7 @@ final class SessionViewModel: ObservableObject {
 
     private func setupThrift() {
         let scanner = thriftScanner
-        scanner.currentImage = { [weak self] in self?.rayBanManager.latestImage }
+        scanner.currentImage = { [weak self] in self?.rayBanManager.latestScanImage }
         scanner.cameraRunning = { [weak self] in
             guard let glasses = self?.rayBanManager else { return false }
             glasses.keepScanCameraAlive()
@@ -1122,6 +1179,10 @@ final class SessionViewModel: ObservableObject {
             if self?.thriftStore.settings.tickSound == true { Chime.shared.playTick() }
         }
         scanner.onCalendarCheck = { [weak self] in self?.checkCalendarDuringScan(stylist: false) }
+        scanner.onClaudeUsage = { [weak self] usage in
+            self?.usageTracker.recordClaude(usage, model: ThriftScanClient.model, isScan: true)
+        }
+        scanner.onDeviceSkip = { [weak self] in self?.usageTracker.recordOnDeviceSkip() }
         scanner.onHit = { [weak self] result, evidence in self?.announceScanHit(result, evidence: evidence) }
         scanner.onStop = { [weak self] reason in self?.thriftScanStopped(reason) }
 
@@ -1159,7 +1220,7 @@ final class SessionViewModel: ObservableObject {
         goIdle()
         Task { [weak self] in
             guard let self else { return }
-            let started = await self.rayBanManager.beginScanning(detector: self.thriftScanner.detector)
+            let started = await self.rayBanManager.beginScanning(detector: self.thriftScanner.detector, lowFrameRate: true)
             self.notice = nil
             guard started else {
                 self.announce("The glasses camera did not start, so thrift mode is off.")
@@ -1172,8 +1233,9 @@ final class SessionViewModel: ObservableObject {
             }
             self.priceStore.resetSessionCounts()
             self.calendarProvider.resetSessionWarnings()
+            self.usageTracker.scanStarted()
             self.thriftScanner.start()
-            self.transcript.append(TranscriptMessage(role: .system, text: "🏷 Thrift mode on – scanning"))
+            self.transcript.append(TranscriptMessage(role: .system, text: "🏷 Thrift mode on – scanning (2 fps, On pause)"))
             self.announce("Thrift mode on.", note: false)
         }
     }
@@ -1188,11 +1250,12 @@ final class SessionViewModel: ObservableObject {
     }
 
     private func thriftScanStopped(_ reason: ThriftScanner.StopReason) {
+        usageTracker.scanStopped()
         rayBanManager.endScanning()
         transcript.append(TranscriptMessage(role: .system, text: "🏷 \(reason.note)"))
         // Don't talk over an answer that is on its way – the transcript line is enough then
         guard !isProcessing else { return }
-        announce("Thrift mode off.", note: false)
+        announce(reason == .idleTimeout ? "Camera resting after a minute idle, sir." : "Thrift mode off.", note: false)
     }
 
     /// Speak a short status line, then go back to rest (no follow-up listening)
@@ -1266,7 +1329,7 @@ final class SessionViewModel: ObservableObject {
             .compactMap { $0 }
             .filter { Date().timeIntervalSince($0.date) < saveThatValidity * 2 }
             .max { $0.date < $1.date }
-        var photo = recent?.photo ?? (rayBanManager.isRunning ? rayBanManager.latestImage : nil)
+        var photo = recent?.photo ?? (rayBanManager.isRunning ? (rayBanManager.latestScanImage ?? rayBanManager.latestImage) : nil)
         if photo == nil, let data = await activeSource.capturePhoto() { photo = UIImage(data: data) }
         guard let photo else {
             announce("I couldn't get a picture to save.")
@@ -1351,6 +1414,7 @@ final class SessionViewModel: ObservableObject {
             if let (firstRes, firstUsage) = try? await quickScanClient.scan(image: snapped, systemPrompt: prompt, apiKey: config.anthropicAPIKey) {
                 var res = firstRes
                 sessionUsage.add(firstUsage)
+                usageTracker.recordClaude(firstUsage, model: ThriftScanClient.model, isScan: false)
                 if thriftScanner.isScanning { thriftScanner.addUsage(firstUsage) }
                 if stylistScanner.isScanning { stylistScanner.addUsage(firstUsage) }
                 if let r = res, (r.brand.isEmpty || r.confidence < 0.65),
@@ -1359,6 +1423,7 @@ final class SessionViewModel: ObservableObject {
                                                                           apiKey: config.anthropicAPIKey,
                                                                           visualHints: hints.promptHint) {
                     sessionUsage.add(extra)
+                    usageTracker.recordClaude(extra, model: ThriftScanClient.model, isScan: false)
                     if let refined { res = refined }
                 }
                 if let r = res {
@@ -1425,7 +1490,7 @@ final class SessionViewModel: ObservableObject {
 
     private func setupStylist() {
         let scanner = stylistScanner
-        scanner.currentImage = { [weak self] in self?.rayBanManager.latestImage }
+        scanner.currentImage = { [weak self] in self?.rayBanManager.latestScanImage }
         scanner.cameraRunning = { [weak self] in
             guard let glasses = self?.rayBanManager else { return false }
             glasses.keepScanCameraAlive()
@@ -1463,6 +1528,10 @@ final class SessionViewModel: ObservableObject {
             if self?.thriftStore.settings.tickSound == true { Chime.shared.playTick() }
         }
         scanner.onCalendarCheck = { [weak self] in self?.checkCalendarDuringScan(stylist: true) }
+        scanner.onClaudeUsage = { [weak self] usage in
+            self?.usageTracker.recordClaude(usage, model: ClaudeOneShot.model, isScan: true)
+        }
+        scanner.onDeviceSkip = { [weak self] in self?.usageTracker.recordOnDeviceSkip() }
         scanner.onRemark = { [weak self] remark in self?.speakStylistRemark(remark) }
         scanner.onNote = { [weak self] note in
             self?.transcript.append(TranscriptMessage(role: .system, text: "🛍 \(note)"))
@@ -1499,7 +1568,8 @@ final class SessionViewModel: ObservableObject {
             .receive(on: DispatchQueue.main)
             .sink { [weak self] profile in
                 self?.syncThriftSizes(from: profile)
-                self?.stylistScanner.refreshPrompt()
+                // Queue profile update so mid-session prompt cache stays warm for at least 10 minutes
+                self?.stylistScanner.markProfileDirty()
             }
             .store(in: &cancellables)
         priceStore.$settings
@@ -1561,7 +1631,8 @@ final class SessionViewModel: ObservableObject {
         goIdle()
         Task { [weak self] in
             guard let self else { return }
-            let started = await self.rayBanManager.beginScanning(detector: self.stylistScanner.detector)
+            let lowPower = self.stylistStore.settings.scanSpeed == .onPause
+            let started = await self.rayBanManager.beginScanning(detector: self.stylistScanner.detector, lowFrameRate: lowPower)
             self.notice = nil
             guard started else {
                 self.announce("The glasses camera did not start, so the stylist is off.")
@@ -1574,9 +1645,10 @@ final class SessionViewModel: ObservableObject {
             self.stylistStore.startTrip()
             self.priceStore.resetSessionCounts()
             self.calendarProvider.resetSessionWarnings()
+            self.usageTracker.scanStarted()
             self.stylistScanner.start()
             self.transcript.append(TranscriptMessage(role: .system,
-                text: "🛍 Stylist scan on – \(self.stylistScanner.effectiveSpeed.shortLabel)"))
+                text: "🛍 Stylist scan on – \(self.stylistScanner.effectiveSpeed.shortLabel) (\(lowPower ? "2" : "7") fps)"))
             self.announce(self.stylistStore.settings.polite("At your service"), note: false)
         }
     }
@@ -1590,10 +1662,11 @@ final class SessionViewModel: ObservableObject {
     }
 
     private func stylistScanStopped(_ reason: StylistScanner.StopReason) {
+        usageTracker.scanStopped()
         rayBanManager.endScanning()
         transcript.append(TranscriptMessage(role: .system, text: "🛍 \(reason.note)"))
         guard !isProcessing else { return }
-        announce("Stylist off.", note: false)
+        announce(reason == .idleTimeout ? "Camera resting after a minute idle, sir." : "Stylist off.", note: false)
     }
 
     /// Unprompted remark from the scan: chime, then one or two sentences in the persona's voice
@@ -1657,6 +1730,14 @@ final class SessionViewModel: ObservableObject {
         case .talkMore:
             stylistStore.settings.talkativeness = settings.talkativeness.louder
             announce(settings.polite("With pleasure") + " I'll mention more.")
+        case .continuousMode:
+            stylistStore.settings.scanSpeed = .continuous
+            if stylistScanner.isScanning { stylistScanner.setEffectiveSpeed(.continuous) }
+            announce(settings.polite("Switched to continuous scanning") + " I'll drop back to on pause after ten quiet minutes.")
+        case .onPauseMode:
+            stylistStore.settings.scanSpeed = .onPause
+            if stylistScanner.isScanning { stylistScanner.setEffectiveSpeed(.onPause) }
+            announce(settings.polite("Switched to on pause scanning"))
         }
         return true
     }
@@ -1665,7 +1746,7 @@ final class SessionViewModel: ObservableObject {
         let seen = stylistScanner.currentItem()
         let recentPrice = lastPriceCheckHit.flatMap { Date().timeIntervalSince($0.date) < saveThatValidity * 2 ? $0 : nil }
         var photo = seen?.photo ?? recentPrice?.photo
-        if photo == nil, rayBanManager.isRunning { photo = rayBanManager.latestImage }
+        if photo == nil, rayBanManager.isRunning { photo = rayBanManager.latestScanImage ?? rayBanManager.latestImage }
         if photo == nil, let data = await activeSource.capturePhoto() { photo = UIImage(data: data) }
         let item = seen?.item
         let brand = item?.brand ?? recentPrice?.result.brand ?? ""
@@ -1773,6 +1854,7 @@ final class SessionViewModel: ObservableObject {
 
     private func addStylistUsage(_ usage: DirectClaudeClient.Usage) {
         sessionUsage.add(usage)
+        usageTracker.recordClaude(usage, model: ClaudeOneShot.model, isScan: false)
         if stylistScanner.isScanning { stylistScanner.addUsage(usage) }
     }
 
@@ -1858,6 +1940,7 @@ final class SessionViewModel: ObservableObject {
         do {
             let (tagged, usage) = try await closetTagger.tag(image: image, apiKey: config.anthropicAPIKey)
             sessionUsage.add(usage)
+            usageTracker.recordClaude(usage, model: ClaudeOneShot.model, isScan: false)
             guard let tagged else { return "Couldn't identify that garment clearly — try better lighting." }
             let saved = closetStore.add(tagged, photo: image)
             transcript.append(TranscriptMessage(role: .system, text: "🧥 Added to My Closet: \(saved.summaryLine)"))
@@ -1872,7 +1955,7 @@ final class SessionViewModel: ObservableObject {
             announce("Adding to your closet needs your Claude API key under Settings, No PC, sir.")
             return
         }
-        var photo = rayBanManager.isRunning ? rayBanManager.latestImage : nil
+        var photo = rayBanManager.isRunning ? (rayBanManager.latestScanImage ?? rayBanManager.latestImage) : nil
         if photo == nil, let data = await photoForQuestion() { photo = UIImage(data: data) }
         guard let photo else {
             announce("I couldn't capture a clear photo to add to your closet, sir.")
@@ -1933,7 +2016,7 @@ final class SessionViewModel: ObservableObject {
             announce("Looking up a manufacturer tag needs your Claude API key, sir.")
             return
         }
-        var photo = rayBanManager.isRunning ? rayBanManager.latestImage : nil
+        var photo = rayBanManager.isRunning ? (rayBanManager.latestScanImage ?? rayBanManager.latestImage) : nil
         if photo == nil, let data = await photoForQuestion() { photo = UIImage(data: data) }
         guard let photo else {
             announce("I couldn't capture the tag, sir.")
@@ -2107,6 +2190,7 @@ final class SessionViewModel: ObservableObject {
         directClient.reset()
         sessionQuestions = 0
         sessionUsage = DirectClaudeClient.Usage()
+        usageTracker.resetSession()
         lastGatewayMode = nil
         gatewayMemorySent = false
         errorMessage = nil

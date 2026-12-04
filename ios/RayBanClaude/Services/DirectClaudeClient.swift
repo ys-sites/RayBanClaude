@@ -21,6 +21,20 @@ final class DirectClaudeClient {
         let toolsUsed: [String]
         /// Tokens of all API rounds for this question (for the cost estimate in Settings)
         var usage = Usage()
+        /// Actual model used (Haiku by default, Sonnet on escalation)
+        var model: String = DirectClaudeClient.defaultModel
+    }
+
+    /// Per-request efficiency & caching controls (Prompt 5)
+    struct RequestOptions {
+        /// Override model for this turn (e.g. Sonnet on "think harder" or over-budget decision)
+        var modelOverride: String? = nil
+        /// Disable thinking and use tight max_tokens for short Thrift/Stylist answers
+        var shortAnswer: Bool = false
+        /// Stable mode instructions + cheat sheet placed first in the cached system prompt
+        var stableModeRules: String? = nil
+        /// User style profile summary cached behind the stable block and refreshed at most every 10 min
+        var profileSummary: String? = nil
     }
 
     /// Token counts from the `usage` block of the API responses.
@@ -93,12 +107,14 @@ final class DirectClaudeClient {
     private let apiVersion = "2023-06-01"
     /// Server-side fallback models when safety filters refuse
     private let fallbackBeta = "server-side-fallback-2026-07-01"
-    /// Cap for a normal spoken answer. Thinking counts against it too (adaptive thinking is on by default
-    /// on the current models), so not lower – a cap that is too tight cuts answers off mid-sentence.
-    /// Only generated tokens are billed, the cap itself costs nothing.
-    private let maxTokens = 2_048
+    /// Tight token caps per path; retried once at a higher cap only if cut off (`stop_reason == "max_tokens"`).
+    private let shortAnswerMaxTokens = 150
+    private let shortAnswerRetryTokens = 350
+    private let openQuestionMaxTokens = 1_024
+    private let openQuestionRetryTokens = 2_048
     /// Rounds after a tool result (e.g. summarizing web search results) get more room
-    private let maxTokensAfterTool = 4_096
+    private let maxTokensAfterTool = 2_048
+    private let maxTokensAfterToolRetry = 4_096
     /// After this many questions a fresh history begins (with a short text recap) …
     private let maxUserTurns = 4
     /// … and sooner once a photo is in it, so old photos are not sent again and again
@@ -107,6 +123,8 @@ final class DirectClaudeClient {
     /// Long edge for photos sent to Claude – enough for labels, price tags and logos; fewer image tokens
     private let maxImageEdge: CGFloat = 1024
     private let jpegQuality: CGFloat = 0.7
+    /// Profile changes mid-session are queued and applied to the cached prompt at most every 10 minutes
+    private let profileSnapshotInterval: TimeInterval = 600
 
     private var history: [[String: Any]] = []
     private var userTurns = 0
@@ -115,10 +133,13 @@ final class DirectClaudeClient {
     private var lastModeId: String?
     /// Short recap for the next fresh history (text only, no thinking blocks)
     private var recap: [(question: String, answer: String)] = []
-    /// Model + tools of the current history – if they change, a new history begins
+    /// Model + tools + thinking mode of the current history – if they change, a new history begins
     private var sessionSignature = ""
     /// State of the memory that Claude already knows in the current history (nil = nothing sent yet)
     private var knownMemory: String?
+    /// Frozen profile summary snapshot so mid-session edits don't bust the prompt cache
+    private var cachedProfileSnapshot: String?
+    private var cachedProfileUpdatedAt: Date = .distantPast
 
     func reset() {
         history.removeAll()
@@ -126,27 +147,46 @@ final class DirectClaudeClient {
         historyHasPhoto = false
         lastModeId = nil
         recap.removeAll()
+        cachedProfileSnapshot = nil
+        cachedProfileUpdatedAt = .distantPast
     }
 
     // MARK: - Asking a question
 
     /// - Parameter memory: Memory list (nil = memory switched off)
     func ask(_ question: String, image: Data?, mode: VisionMode, config: ClaudeConfig, memory: [String]?,
+             options: RequestOptions = RequestOptions(),
              executeTool: ToolExecutor) async throws -> Answer {
         let apiKey = config.anthropicAPIKey
         guard !apiKey.isEmpty else { throw DirectError.missingKey }
 
-        let signature = "\(config.directModel)|\(config.webSearchEnabled)|\(memory != nil)"
+        let activeModel = options.modelOverride ?? config.directModel
+        let useThinking = !options.shortAnswer
+        let stableKey = options.stableModeRules == nil ? "" : mode.id
+        let signature = "\(activeModel)|\(config.webSearchEnabled)|\(memory != nil)|\(useThinking)|\(stableKey)"
         let turnLimit = historyHasPhoto ? maxUserTurnsWithPhoto : maxUserTurns
         if signature != sessionSignature || userTurns >= turnLimit {
             startFreshSession(signature: signature)
         }
 
-        history.append(["role": "user", "content": userContent(question, image: image, mode: mode, memory: memory)])
+        // Snapshot profile at session start, and refresh at most once every 10 minutes so cache hits stay high
+        if let incomingProfile = options.profileSummary {
+            if cachedProfileSnapshot == nil || Date().timeIntervalSince(cachedProfileUpdatedAt) >= profileSnapshotInterval {
+                cachedProfileSnapshot = incomingProfile
+                cachedProfileUpdatedAt = Date()
+            }
+        } else {
+            cachedProfileSnapshot = nil
+        }
+
+        let includeModeInUser = options.stableModeRules == nil
+        history.append(["role": "user", "content": userContent(question, image: image, mode: mode,
+                                                               memory: memory, includeModeBlock: includeModeInUser)])
         userTurns += 1
 
         do {
-            let answer = try await runLoop(apiKey: apiKey, config: config, memory: memory != nil, executeTool: executeTool)
+            let answer = try await runLoop(apiKey: apiKey, model: activeModel, config: config,
+                                           memory: memory != nil, options: options, executeTool: executeTool)
             recap.append((question, answer.text))
             recap = Array(recap.suffix(3))
             return answer
@@ -165,6 +205,8 @@ final class DirectClaudeClient {
         historyHasPhoto = false
         lastModeId = nil
         knownMemory = nil
+        cachedProfileSnapshot = nil
+        cachedProfileUpdatedAt = .distantPast
         sessionSignature = signature
         if !summary.isEmpty {
             pendingRecap = "Summary of the conversation so far:\n\(summary)\n\n"
@@ -178,7 +220,8 @@ final class DirectClaudeClient {
         knownMemory = texts.joined(separator: "\n")
     }
 
-    private func userContent(_ question: String, image: Data?, mode: VisionMode, memory: [String]?) -> [[String: Any]] {
+    private func userContent(_ question: String, image: Data?, mode: VisionMode, memory: [String]?,
+                             includeModeBlock: Bool) -> [[String: Any]] {
         var content: [[String: Any]] = []
         if let image, let jpeg = downscaled(image) {
             historyHasPhoto = true
@@ -187,7 +230,7 @@ final class DirectClaudeClient {
                 "source": ["type": "base64", "media_type": "image/jpeg", "data": jpeg.base64EncodedString()],
             ])
         }
-        // Time and mode go in the user message – so the system prompt stays unchanged
+        // Changing per-request items (time, memory delta, question) go LAST in the user message so system cache hits
         var text = pendingRecap + "(Local time: \(Self.clock.string(from: Date())))\n"
         pendingRecap = ""
         // Memory only if Claude doesn't know this state yet (new history or changed)
@@ -198,7 +241,7 @@ final class DirectClaudeClient {
             }
             knownMemory = key
         }
-        if mode.id != lastModeId {
+        if includeModeBlock, mode.id != lastModeId {
             text += "[Mode “\(mode.name)”: \(mode.systemPrompt)]\n"
             lastModeId = mode.id
         }
@@ -207,25 +250,42 @@ final class DirectClaudeClient {
         return content
     }
 
-    private func runLoop(apiKey: String, config: ClaudeConfig, memory: Bool, executeTool: ToolExecutor) async throws -> Answer {
+    private func runLoop(apiKey: String, model: String, config: ClaudeConfig, memory: Bool,
+                         options: RequestOptions, executeTool: ToolExecutor) async throws -> Answer {
         var toolsUsed: [String] = []
         var collected: [String] = []
         var usage = Usage()
         var afterTool = false
+        var retriedForLength = false
 
         for _ in 0..<maxToolRounds {
-            let response = try await send(apiKey: apiKey, config: config, memory: memory,
-                                          maxTokens: afterTool ? maxTokensAfterTool : maxTokens)
+            let tokenLimit: Int
+            if afterTool {
+                tokenLimit = retriedForLength ? maxTokensAfterToolRetry : maxTokensAfterTool
+            } else if options.shortAnswer {
+                tokenLimit = retriedForLength ? shortAnswerRetryTokens : shortAnswerMaxTokens
+            } else {
+                tokenLimit = retriedForLength ? openQuestionRetryTokens : openQuestionMaxTokens
+            }
+            let response = try await send(apiKey: apiKey, model: model, config: config, memory: memory,
+                                          maxTokens: tokenLimit, options: options)
             usage.add(response["usage"] as? [String: Any])
             let content = response["content"] as? [[String: Any]] ?? []
             let stopReason = response["stop_reason"] as? String ?? ""
+
+            // Retry once at a higher token cap ONLY if the response was actually cut off
+            if stopReason == "max_tokens", !retriedForLength {
+                retriedForLength = true
+                continue
+            }
+
             // Append the response unchanged (including thinking and fallback blocks)
             history.append(["role": "assistant", "content": content])
 
             if stopReason == "refusal" {
                 history.removeAll()
                 userTurns = maxUserTurns
-                return Answer(text: "Sorry, I can't help with that.", toolsUsed: toolsUsed, usage: usage)
+                return Answer(text: "Sorry, I can't help with that.", toolsUsed: toolsUsed, usage: usage, model: model)
             }
 
             collected += content.compactMap { $0["type"] as? String == "text" ? $0["text"] as? String : nil }
@@ -248,6 +308,7 @@ final class DirectClaudeClient {
                     results.append(Self.toolResult(id: id, output: output))
                 }
                 afterTool = true
+                retriedForLength = false
                 // All results in ONE user message
                 history.append(["role": "user", "content": results])
             case "pause_turn":
@@ -255,12 +316,12 @@ final class DirectClaudeClient {
                 continue // Server tool (web search) needs another round
             default:
                 let text = collected.joined(separator: " ").trimmingCharacters(in: .whitespacesAndNewlines)
-                return Answer(text: text.isEmpty ? "Done." : text, toolsUsed: toolsUsed, usage: usage)
+                return Answer(text: text.isEmpty ? "Done." : text, toolsUsed: toolsUsed, usage: usage, model: model)
             }
         }
         let text = collected.joined(separator: " ").trimmingCharacters(in: .whitespacesAndNewlines)
         return Answer(text: text.isEmpty ? "That took too many steps – please ask more simply." : text,
-                      toolsUsed: toolsUsed, usage: usage)
+                      toolsUsed: toolsUsed, usage: usage, model: model)
     }
 
     private static func toolResult(id: String, output: ToolOutput) -> [String: Any] {
@@ -277,22 +338,44 @@ final class DirectClaudeClient {
 
     // MARK: - HTTP
 
-    private func send(apiKey: String, config: ClaudeConfig, memory: Bool, maxTokens: Int) async throws -> [String: Any] {
+    private func buildSystemBlocks(options: RequestOptions) -> [[String: Any]] {
+        // Stable content first (system prompt + mode playbook/cheat sheet), then cached profile snapshot
+        var stableText = Self.systemPrompt
+        if let modeRules = options.stableModeRules, !modeRules.isEmpty {
+            stableText += "\n\n" + modeRules
+        }
+        var blocks: [[String: Any]] = [
+            ["type": "text", "text": stableText, "cache_control": ["type": "ephemeral"]],
+        ]
+        if let profile = cachedProfileSnapshot, !profile.isEmpty {
+            blocks.append([
+                "type": "text",
+                "text": "User profile (from what the user told the app):\n\(profile)",
+                "cache_control": ["type": "ephemeral"],
+            ])
+        }
+        return blocks
+    }
+
+    private func send(apiKey: String, model: String, config: ClaudeConfig, memory: Bool,
+                      maxTokens: Int, options: RequestOptions) async throws -> [String: Any] {
         guard let endpoint else { throw DirectError.badResponse(0) }
-        let usesFallback = config.directModel != "claude-haiku-5-5" // Haiku has no server-side fallback models
+        let usesFallback = model != "claude-haiku-5-5" // Haiku has no server-side fallback models
         var body: [String: Any] = [
-            "model": config.directModel,
+            "model": model,
             "max_tokens": maxTokens,
-            "system": Self.systemPrompt,
+            "system": buildSystemBlocks(options: options),
             "tools": Self.tools(webSearch: config.webSearchEnabled, memory: memory),
             "messages": history,
-            // Voice assistant: fast, short answers
-            "output_config": ["effort": "low"],
-            // Automatic prompt caching: the repeated history costs only a fraction. Order on the wire is
-            // tools → system → messages; tools and system prompt never change within a history and the
-            // changing parts (time, memory, mode, question) are only in the newest user message.
             "cache_control": ["type": "ephemeral"],
         ]
+        if options.shortAnswer {
+            // Short-answer paths (Thrift one-liners, Stylist remarks): thinking OFF so no thinking tokens are billed
+            body["thinking"] = ["type": "disabled"]
+        } else {
+            // Open user questions keep low-effort thinking for thoughtful answers
+            body["output_config"] = ["effort": "low"]
+        }
         if usesFallback { body["fallbacks"] = "default" }
 
         var request = URLRequest(url: endpoint)
