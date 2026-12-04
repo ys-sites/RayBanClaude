@@ -263,7 +263,7 @@ final class UnifiedItemStore: ObservableObject {
 
         for piece in closet.items {
             var u = UnifiedItem(
-                id: piece.id, createdAt: piece.dateAdded, updatedAt: piece.dateAdded,
+                id: piece.id, createdAt: piece.date, updatedAt: piece.date,
                 brand: "", itemType: piece.name, colors: piece.colors,
                 material: piece.material, category: piece.category.rawValue,
                 formality: piece.formality, status: .inCloset, liked: true

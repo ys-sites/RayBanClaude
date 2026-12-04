@@ -112,7 +112,8 @@ struct ThriftSettings: Codable, Equatable {
         """
         You check photos from smart glasses of a menswear buyer in Montreal. Decide if the item is worth buying to resell (\(platform.soldPrices), \(marketplace.currencyCode)).
         Reply with ONE JSON object and nothing else:
-        {"hit": true or false, "confidence": 0 to 1, "brand": "...", "item": "...", "resale": "about $X-Y", "tag_price": null, "warning": "", "say": "one short line"}
+        {"hit": true or false, "confidence": 0 to 1, "brand": "...", "item": "...", "resale": "about $X-Y", "tag_price": null, "visible_flaws": [], "quick_grade": "A|B|C|D|F|unknown", "warning": "", "say": "one short line"}
+        \(ConditionPrompts.compactChecklist)
         Rules:
         - hit is true only for a clearly visible garment, shoe or accessory from a FLAG brand or strong quality/construction signals (single-stitch, union tag, Talon zipper, Made in USA/Canada/Japan/Italy/England) that would resell well.
         - SKIP brands, distant racks, people, floors, blurry views: hit false.

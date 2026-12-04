@@ -113,6 +113,7 @@ final class SessionViewModel: ObservableObject {
     private let closetTagger = ClosetTaggerClient()
     private let goesWithClient = ClosetGoesWithClient()
     private let authClient = AuthenticityClient()
+    private let conditionClient = ConditionInspectionClient()
     private let tagLookupClient = TagLookupClient()
     private var lastCalendarCheckAt: Date = .distantPast
     /// Latest ad-hoc "price check" hit so "good call" / "save it" / "I bought it" right after stores its evidence
@@ -122,6 +123,16 @@ final class SessionViewModel: ObservableObject {
     private var authBrand = ""
     private var authFindings: [AuthenticityFinding] = []
     private var authValueEstimate: Double?
+    /// Guided condition inspection session state (Upgrade 11; nil = not running)
+    @Published private(set) var conditionStepIndex: Int?
+    private var conditionSteps: [ConditionViewStep] = []
+    private var conditionResults: [ConditionStepResult] = []
+    private var conditionItemId: UUID?
+    private var conditionItemDescription = ""
+    private var conditionBaseValue: Double?
+    private var conditionIsWorkwear = false
+    /// Pending "Shall I check it over, sir?" offer from a high-value scan remark
+    private var pendingConditionOfferItemId: UUID?
     /// Voice setup of the style profile: current question (nil = not running)
     @Published private(set) var interviewStep: Int?
     /// Setup paused (silence or "stop") – "set up my style profile" continues here
@@ -732,7 +743,8 @@ final class SessionViewModel: ObservableObject {
                 let moved = unifiedStore.moveBoughtToCloset(tripId: tripId)
                 for item in unifiedStore.closet.prefix(moved) {
                     closetStore.merge([ClosetItem(name: item.title, category: ClosetItem.Category(rawValue: item.category) ?? .top,
-                                                  colors: item.colors, material: item.material, formality: item.formality)])
+                                                  colors: item.colors, pattern: "", material: item.material, styleTags: [],
+                                                  formality: item.formality, season: "")])
                 }
                 announce(stylistStore.settings.polite("Done — added \(moved) to your closet"))
             } else {
@@ -740,12 +752,29 @@ final class SessionViewModel: ObservableObject {
             }
             return
         }
+        // Pending "Shall I check it over, sir?" condition inspection offer
+        if let offerId = pendingConditionOfferItemId {
+            pendingConditionOfferItemId = nil
+            if let yes = Self.interpretYesNo(text) {
+                transcript.append(TranscriptMessage(role: .user, text: text))
+                if yes {
+                    await startConditionInspection(targetItemId: offerId)
+                } else {
+                    announce(stylistStore.settings.polite("Very well"))
+                }
+                return
+            }
+        }
         if interviewStep != nil {
             await handleInterviewAnswer(text)
             return
         }
         if authStep != nil {
             await handleAuthenticityResponse(text)
+            return
+        }
+        if conditionStepIndex != nil {
+            await handleConditionStepResponse(text)
             return
         }
         // Stop guidance immediately on "stop", "found it", "got it"
@@ -772,6 +801,10 @@ final class SessionViewModel: ObservableObject {
         // Upgrade 8 Part B: "Which one?", "the other one", "the green one", "further left"
         if (isStylistMode || isThriftMode), CurrentViewResolver.looksLikePointing(text),
            await handlePointingQuery(text) {
+            return
+        }
+        // Upgrade 11: instant zero-API learning of personal flaw tolerances ("I don't mind pilling", "stain comes out easy")
+        if (isStylistMode || isThriftMode), handleFlawToleranceComment(text) {
             return
         }
         // Stylist mode: a comment about taste or fit teaches the style profile
@@ -1588,7 +1621,8 @@ final class SessionViewModel: ObservableObject {
         }
         scanner.maySpeakNow = { [weak self] in
             guard let self else { return false }
-            return self.interviewStep == nil && !self.isProcessing && !self.speechManager.isSpeaking
+            return self.interviewStep == nil && self.authStep == nil && self.conditionStepIndex == nil
+                && !self.isProcessing && !self.speechManager.isSpeaking
                 && !self.speechManager.isHumanConversationActive
                 && !self.tripStore.fittingRoomActive
                 && (self.state == .standby || self.state == .idle)
@@ -1796,6 +1830,7 @@ final class SessionViewModel: ObservableObject {
                 status: .flagged
             ), photo: seen.photo)
             currentFocusItemId = record.id
+            pendingConditionOfferItemId = remark.offersConditionCheck ? record.id : nil
         }
 
         let priority: RemarkPriorityQueue.Priority
@@ -2364,7 +2399,7 @@ final class SessionViewModel: ObservableObject {
                 announce("Pass on it, sir — grade \(item.conditionGrade) condition lowers the value too much.")
                 return true
             }
-            if let dupName = dup.duplicateMatch {
+            if let dupName = dup.duplicates.first?.name {
                 announce("I'd lean no, sir — you already own a very similar \(dupName), unless the price is a steal.\(budgetLeft)")
                 return true
             }
@@ -2429,8 +2464,9 @@ final class SessionViewModel: ObservableObject {
             return true
 
         case .inspectCondition:
-            // Handled in Upgrade 11 (condition branch); stub safely if called before Upgrade 11
-            return false
+            transcript.append(TranscriptMessage(role: .user, text: text))
+            await startConditionInspection(targetItemId: nil)
+            return true
         }
     }
 
@@ -2726,6 +2762,165 @@ final class SessionViewModel: ObservableObject {
         )
         transcript.append(TranscriptMessage(role: .assistant, text: "🔍 \(verdict)"))
         announce(verdict, note: false)
+    }
+
+    // MARK: Upgrade 11 — Guided Close-Up Condition Grading & Flaw Tolerance Learning
+
+    private func startConditionInspection(targetItemId: UUID?) async {
+        guard config.hasDirectKey else {
+            announce("Condition inspection needs your Claude API key under Settings, No PC, sir.")
+            return
+        }
+        let item: UnifiedItem?
+        if let targetItemId {
+            item = unifiedStore.items.first(where: { $0.id == targetItemId }) ?? resolveCurrentUnifiedItem()
+        } else {
+            item = resolveCurrentUnifiedItem()
+        }
+        let category = item.flatMap { ClosetItem.Category(rawValue: $0.category) } ?? .top
+        let desc = item?.title ?? "garment"
+        conditionItemId = item?.id
+        conditionItemDescription = desc
+        conditionBaseValue = item?.estimatedValue
+        let hay = "\(item?.brand ?? "") \(item?.itemType ?? "") \(item?.material ?? "")".lowercased()
+        conditionIsWorkwear = hay.contains("denim") || hay.contains("carhartt") || hay.contains("workwear")
+            || hay.contains("selvedge") || hay.contains("jean")
+        conditionSteps = ConditionInspectionClient.steps(for: item?.itemType ?? "", category: category)
+        conditionResults = []
+        conditionStepIndex = 0
+        transcript.append(TranscriptMessage(role: .system,
+            text: "🔎 Condition inspection started (\(conditionSteps.count) close-up views for \(desc))"))
+        askInterview(conditionSteps[0].promptLine)
+    }
+
+    private func handleConditionStepResponse(_ text: String) async {
+        guard let idx = conditionStepIndex, conditionSteps.indices.contains(idx) else { return }
+        let step = conditionSteps[idx]
+        transcript.append(TranscriptMessage(role: .user, text: text))
+        let low = text.lowercased()
+        if StylistCommand.isStop(text) || low == "done" || low.contains("that's enough") || low.contains("thats enough") {
+            finishConditionInspection()
+            return
+        }
+        var flawAlert: String?
+        if !StylistCommand.isSkip(text) {
+            let wantPhone = low.contains("phone")
+            var data = wantPhone ? await iPhoneFallbackPhoto() : await activeSource.capturePhoto()
+            if data == nil, !wantPhone { data = await iPhoneFallbackPhoto() }
+            guard let data, let rawImage = UIImage(data: data) else {
+                askInterview("I couldn't capture that view, sir. Try again or say skip.")
+                return
+            }
+            if !wantPhone,
+               let detail = GrayThumbnail(rawImage, side: GrayThumbnail.sharpnessSide),
+               detail.sharpness < AuthenticityClient.minCloseUpSharpness {
+                askInterview("That close-up is a touch soft, sir. Hold steady or use your phone camera and say phone.")
+                return
+            }
+            let safeImage = PrivacyImageProcessor.sanitizeForStorage(rawImage)
+            if let itemId = conditionItemId {
+                unifiedStore.addInspectionPhoto(safeImage, to: itemId, viewLabel: step.label)
+            }
+            do {
+                let (result, usage) = try await conditionClient.inspect(
+                    image: safeImage, step: step, itemDescription: conditionItemDescription, apiKey: config.anthropicAPIKey
+                )
+                addStylistUsage(usage)
+                if let result {
+                    conditionResults.append(result)
+                    let flawNote = result.flaws.first.map { " — \($0.severity) \($0.type) at \($0.location)" } ?? ""
+                    transcript.append(TranscriptMessage(role: .system,
+                        text: "🔎 \(step.label.capitalized): Grade \(result.grade.rawValue) (\(result.score)/10)\(flawNote)"))
+                    if let bad = result.flaws.first(where: { $0.severity == "major" || $0.severity == "moderate" }) {
+                        flawAlert = "I spot a \(bad.severity) \(bad.type) at the \(bad.location). "
+                    }
+                }
+            } catch {
+                transcript.append(TranscriptMessage(role: .system, text: "🔎 Inspection step failed — moving on"))
+            }
+        }
+        let nextIdx = idx + 1
+        if conditionSteps.indices.contains(nextIdx) {
+            conditionStepIndex = nextIdx
+            askInterview((flawAlert ?? "") + conditionSteps[nextIdx].promptLine)
+        } else {
+            finishConditionInspection()
+        }
+    }
+
+    private func finishConditionInspection() {
+        conditionStepIndex = nil
+        let results = conditionResults
+        let itemId = conditionItemId
+        let baseValue = conditionBaseValue
+        let isWorkwear = conditionIsWorkwear
+        conditionSteps = []
+        conditionResults = []
+        conditionItemId = nil
+        guard !results.isEmpty else {
+            announce("Condition check cancelled, sir.")
+            return
+        }
+        let report = ConditionInspectionClient.combine(
+            results,
+            baseValue: baseValue,
+            isDenimOrWorkwear: isWorkwear,
+            multipliers: ConditionMultipliers.load(),
+            addressPrefix: stylistStore.settings.addressPrefix
+        )
+        if let itemId {
+            unifiedStore.update(id: itemId) { item in
+                item.conditionGrade = report.grade.rawValue
+                item.conditionScore = report.score
+                item.conditionConfidence = report.confidence
+                item.flaws = report.flaws
+                item.inspectedViews = report.inspectedViews
+                item.conditionNotes = report.summaryNote
+                if var draft = item.listingDraft {
+                    draft.conditionNotes = report.summaryNote
+                    item.listingDraft = draft
+                } else if item.status == .bought {
+                    item.listingDraft = ListingDraft.make(
+                        brand: item.brand, item: item.itemType,
+                        color: item.colors.first ?? "", size: item.size,
+                        conditionNotes: report.summaryNote,
+                        evidence: item.priceEvidence, resale: item.resaleText
+                    )
+                }
+            }
+        }
+        transcript.append(TranscriptMessage(role: .assistant,
+            text: "🔎 Grade \(report.grade.rawValue) (\(report.score)/10, \(report.confidence) confidence): \(report.spokenVerdict)"))
+        announce(report.spokenVerdict, note: false)
+    }
+
+    /// Instant zero-API learning of personal flaw tolerances ("that stain comes out easy", "I don't mind pilling", "never buy holes")
+    private func handleFlawToleranceComment(_ text: String) -> Bool {
+        let low = text.lowercased()
+        let cues: [(match: [String], term: String)] = [
+            (["don't mind pilling", "dont mind pilling", "pilling is fine", "okay with pilling", "ok with pilling"], "tolerates minor pilling"),
+            (["stain comes out", "stains come out", "don't mind stains", "dont mind stains", "can wash that out"], "comfortable treating removable stains"),
+            (["don't mind fading", "dont mind fading", "love fading", "like the fade", "good fade"], "likes natural vintage fade"),
+            (["can sew", "easy fix", "don't mind missing button", "dont mind missing buttons"], "comfortable fixing buttons/seams"),
+            (["hate stains", "no stains", "never buy stains", "skip stains"], "avoids any stains"),
+            (["no holes", "hate holes", "skip holes", "no moth holes"], "strictly avoids holes"),
+            (["hate pilling", "no pilling", "skip pilling"], "avoids pilling"),
+        ]
+        guard let matched = cues.first(where: { pair in pair.match.contains { low.contains($0) } }) else {
+            return false
+        }
+        transcript.append(TranscriptMessage(role: .user, text: text))
+        styleStore.update("Flaw tolerance: \(matched.term)") { profile in
+            if let idx = profile.flawTolerances.firstIndex(where: { $0.term == matched.term }) {
+                profile.flawTolerances[idx].count += 1
+                profile.flawTolerances[idx].firm = true
+            } else {
+                profile.flawTolerances.append(LearnedTerm(term: matched.term, count: 2, firm: true))
+            }
+        }
+        transcript.append(TranscriptMessage(role: .system, text: "🧠 Style profile: \(matched.term)"))
+        announce("Noted, sir — I'll remember that for condition grading.", note: false)
+        return true
     }
 
     // MARK: Import my-colors.json & my-style-profile.json

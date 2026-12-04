@@ -89,6 +89,11 @@ struct SettingsView: View {
             } label: {
                 LabeledContent("My stores", value: "\(viewModel.tripStore.stores.count)")
             }
+            NavigationLink {
+                ConditionMultipliersView()
+            } label: {
+                LabeledContent("Condition multipliers", value: "A–F")
+            }
             LabeledContent("Unified items", value: "\(viewModel.unifiedStore.items.count)")
         } header: {
             HUDLabel("Shopping")

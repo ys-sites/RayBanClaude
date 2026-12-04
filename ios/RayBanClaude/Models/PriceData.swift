@@ -309,6 +309,11 @@ struct PriceVerdict: Sendable {
         var color: String = ""
         var quality: String = ""
         var conditionWarning: String = ""
+        /// Condition grade A–F from quick scan or guided inspection (Upgrade 11)
+        var conditionGrade: String = ""
+        var isGoodFadeWorkwear: Bool = false
+        var compsAlreadyConditionMatched: Bool = false
+        var isRarePiece: Bool = false
         var soldEvidence: PriceEvidence?
         var askingEvidence: PriceEvidence?
         var claudeLow: Double?
@@ -380,8 +385,8 @@ struct PriceVerdict: Sendable {
         }
 
         let mergedLinks = deduplicateLinks((input.soldEvidence?.links ?? []) + (input.askingEvidence?.links ?? []))
-        let evidence: PriceEvidence
-        let anchorValue: Double
+        var evidence: PriceEvidence
+        var anchorValue: Double
 
         if var sold = input.soldEvidence, sold.sampleCount >= 1, sold.median > 0 {
             sold.activeCount = activeCount
@@ -417,6 +422,21 @@ struct PriceVerdict: Sendable {
                 links: mergedLinks
             )
             anchorValue = mid
+        }
+
+        // Upgrade 11 Part D: apply editable condition multiplier (no double-discount if comps already match or good workwear fade)
+        let parsedGrade = ConditionGrade.parse(input.conditionGrade)
+        if parsedGrade != .unknown && !input.compsAlreadyConditionMatched && !input.isGoodFadeWorkwear {
+            let factor = ConditionMultipliers.load().factor(for: parsedGrade)
+            if factor < 0.99 {
+                anchorValue *= factor
+                evidence.median *= factor
+                evidence.low *= factor
+                evidence.high *= factor
+                if !evidence.source.contains("Grade") {
+                    evidence.source += " · Grade \(parsedGrade.rawValue) adjusted"
+                }
+            }
         }
 
         // 2. Check condition / fake risk and personal budget
@@ -542,7 +562,22 @@ struct PriceVerdict: Sendable {
             }
         }
 
-        // 3. Apply condition flaw downgrades
+        // 3. Apply condition flaw & grade downgrades (Upgrade 11 Part D)
+        if parsedGrade == .D || parsedGrade == .F {
+            if !input.isRarePiece {
+                call = .skip
+                reason = "grade \(parsedGrade.rawValue) condition — skip unless rare"
+            } else if call == .grabIt {
+                call = .maybe
+                reason = "grade \(parsedGrade.rawValue) rare piece — verify repairability"
+            }
+        } else if parsedGrade == .C && call == .grabIt {
+            let tagStillClears = input.thriftTagPrice.map { $0 > 0 && (anchorValue / $0) >= 3.0 && (anchorValue - $0) >= 20 } ?? false
+            if !tagStillClears {
+                call = .maybe
+                reason = "grade C condition — margin reduced"
+            }
+        }
         if hasFatalFlaw {
             call = call == .grabIt ? .maybe : .skip
             reason = "check condition: \(input.conditionWarning)"

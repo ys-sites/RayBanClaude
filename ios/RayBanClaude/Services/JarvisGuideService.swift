@@ -346,7 +346,7 @@ final class GuideMeController: ObservableObject {
         let bestSide: String
     }
 
-    private static func evaluateFrame(_ image: UIImage, against target: GuideTarget) -> FrameEval {
+    nonisolated private static func evaluateFrame(_ image: UIImage, against target: GuideTarget) -> FrameEval {
         // Compute feature print distance when available
         var featureDist: Float?
         if let blob = target.featurePrintBlob,
@@ -367,12 +367,12 @@ final class GuideMeController: ObservableObject {
         return FrameEval(distance: featureDist, bestSide: bestSide)
     }
 
-    static func dominantColor(of image: UIImage) -> (r: Double, g: Double, b: Double)? {
+    nonisolated static func dominantColor(of image: UIImage) -> (r: Double, g: Double, b: Double)? {
         let crop = ImageTools.cropCenter(image, fraction: 0.50)
         return averageRGB(of: crop)
     }
 
-    private static func bestColorStrip(in image: UIImage, targetColor: (r: Double, g: Double, b: Double)?) -> String {
+    nonisolated private static func bestColorStrip(in image: UIImage, targetColor: (r: Double, g: Double, b: Double)?) -> String {
         guard let targetColor, let cg = ImageTools.cgImage(of: image) else { return "just ahead of center" }
         let w = CGFloat(cg.width)
         let h = CGFloat(cg.height)
@@ -396,7 +396,7 @@ final class GuideMeController: ObservableObject {
         return winner
     }
 
-    private static func averageRGB(of image: UIImage) -> (r: Double, g: Double, b: Double)? {
+    nonisolated private static func averageRGB(of image: UIImage) -> (r: Double, g: Double, b: Double)? {
         guard let cg = ImageTools.cgImage(of: image) else { return nil }
         let side = 8
         var rgba = [UInt8](repeating: 0, count: side * side * 4)
@@ -420,7 +420,7 @@ final class GuideMeController: ObservableObject {
         return (r / count, g / count, b / count)
     }
 
-    static func featurePrintData(for image: UIImage) -> Data? {
+    nonisolated static func featurePrintData(for image: UIImage) -> Data? {
         guard let cg = ImageTools.cgImage(of: image) else { return nil }
         let req = VNGenerateImageFeaturePrintRequest()
         let handler = VNImageRequestHandler(cgImage: cg, orientation: .up)

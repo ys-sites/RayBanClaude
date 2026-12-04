@@ -346,3 +346,52 @@ struct MyStoresView: View {
         .navigationTitle("My stores")
     }
 }
+
+
+// MARK: - Editable Condition Multipliers (Upgrade 11)
+
+struct ConditionMultipliersView: View {
+    @State private var multipliers = ConditionMultipliers.load()
+
+    var body: some View {
+        Form {
+            Section {
+                multiplierRow(label: "Grade A (9–10, like new)", value: $multipliers.gradeA)
+                multiplierRow(label: "Grade B (7–8, very good)", value: $multipliers.gradeB)
+                multiplierRow(label: "Grade C (5–6, visible flaw)", value: $multipliers.gradeC)
+                multiplierRow(label: "Grade D (3–4, fair / notable)", value: $multipliers.gradeD)
+                multiplierRow(label: "Grade F (0–2, damaged)", value: $multipliers.gradeF)
+            } header: {
+                HUDLabel("Resale value multipliers")
+            } footer: {
+                Text("Applied to estimated resale value when grading flaws. Condition-matched comps are never double-discounted, and natural denim/workwear fade is protected.")
+            }
+
+            Section {
+                Button("Reset to defaults") {
+                    multipliers = ConditionMultipliers()
+                    multipliers.save()
+                }
+            }
+        }
+        .navigationTitle("Condition multipliers")
+        .navigationBarTitleDisplayMode(.inline)
+        .onChange(of: multipliers) { _, updated in
+            updated.save()
+        }
+    }
+
+    private func multiplierRow(label: String, value: Binding<Double>) -> some View {
+        Stepper(value: value, in: 0.05...1.20, step: 0.05) {
+            HStack {
+                Text(label)
+                    .font(.subheadline)
+                    .foregroundStyle(Color.hudInk)
+                Spacer()
+                Text("\(Int((value.wrappedValue * 100).rounded()))%")
+                    .font(.hudMono(14))
+                    .foregroundStyle(Color.hudGold)
+            }
+        }
+    }
+}
