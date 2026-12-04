@@ -70,3 +70,13 @@ npm-debug.log*
 # Temporary
 tmp/
 *.tmp
+.firecrawl/
+
+# Personal media, prompts, and generated private style profiles – never commit
+Data of me/
+Inspired fashion/
+AI Inspo/
+my-colors.json
+my-style-profile.json
+my-outfit-guide.md
+PROMPT-*.md

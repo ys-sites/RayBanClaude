@@ -102,8 +102,9 @@ final class LikedItemsStore: ObservableObject {
 
     func add(brand: String, item: String, color: String, action: LikedItem.Action, photo: UIImage?) {
         guard let photo else { return }
+        let safePhoto = PrivacyImageProcessor.sanitizeForStorage(photo)
         var entry = LikedItem(brand: brand, item: item, color: color, action: action)
-        if let dir = directory, let jpeg = ImageTools.jpeg(photo, maxEdge: Self.thumbnailEdge, quality: 0.72) {
+        if let dir = directory, let jpeg = ImageTools.jpeg(safePhoto, maxEdge: Self.thumbnailEdge, quality: 0.72) {
             let file = "\(entry.id.uuidString).jpg"
             if (try? jpeg.write(to: dir.appendingPathComponent(file), options: [.atomic, .completeFileProtection])) != nil {
                 entry.photoFile = file
@@ -117,7 +118,7 @@ final class LikedItemsStore: ObservableObject {
         saveIndex()
 
         let id = entry.id
-        let scaled = ImageTools.scaled(photo, maxEdge: Self.thumbnailEdge)
+        let scaled = ImageTools.scaled(safePhoto, maxEdge: Self.thumbnailEdge)
         Task.detached(priority: .utility) {
             guard let blob = Self.computePrintBlob(for: scaled) else { return }
             await MainActor.run { [weak self] in

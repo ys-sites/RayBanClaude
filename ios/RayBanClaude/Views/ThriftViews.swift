@@ -233,7 +233,8 @@ struct ThriftFindsView: View {
                         resale: find.resale,
                         verdictReason: find.verdictReason,
                         evidence: find.priceEvidence,
-                        photoURL: store.photoURL(for: find)
+                        photoURL: store.photoURL(for: find),
+                        listingDraft: find.listingDraft
                     )
                 } label: {
                     HStack(spacing: 12) {

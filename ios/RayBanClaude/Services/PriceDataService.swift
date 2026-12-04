@@ -74,7 +74,12 @@ final class PriceDataStore: ObservableObject {
         if allowSoldFetch { soldFetchCalls += 1 }
         if allowEbay { ebayCalls += 1 }
 
-        let croppedJPEG = allowEbay ? image.flatMap { PriceDataService.centerCroppedJPEG($0) } : nil
+        let croppedJPEG: Data?
+        if allowEbay, let image, let faceSafe = PrivacyImageProcessor.sanitizeForExternalAPI(image) {
+            croppedJPEG = PriceDataService.centerCroppedJPEG(faceSafe)
+        } else {
+            croppedJPEG = nil
+        }
         let bundle = await service.fetchBundle(
             brand: brand,
             item: item,
@@ -91,10 +96,12 @@ final class PriceDataStore: ObservableObject {
     }
 
     /// Optional Google Cloud Vision Web Detection – called only when enabled and brand confidence is low.
+    /// Skips frames with clearly visible faces that cannot be cropped cleanly to the garment.
     func identifyWithVision(image: UIImage) async -> VisionWebHints? {
         let current = settings
         guard current.canUseGoogleVision, visionCalls < current.visionCap else { return nil }
-        guard let jpeg = PriceDataService.centerCroppedJPEG(image, maxEdge: 640, quality: 0.7) else { return nil }
+        guard let faceSafe = PrivacyImageProcessor.sanitizeForExternalAPI(image),
+              let jpeg = PriceDataService.centerCroppedJPEG(faceSafe, maxEdge: 640, quality: 0.7) else { return nil }
         visionCalls += 1
         return await service.webDetection(imageJPEG: jpeg, apiKey: current.googleVisionAPIKey)
     }

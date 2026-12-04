@@ -1,11 +1,8 @@
 import Foundation
 import AVFoundation
 
-/// Detects the wake word (“Hey Claude” or “Claudi”) in the speech recognition text
+/// Detects the wake word (“Hey Jarvis”, with “Hey Claude” kept as a fallback) in speech recognition text
 /// and returns the rest of the sentence as the command.
-///
-/// “Claude” alone is deliberately not enough – otherwise every conversation *about* Claude would trigger it.
-/// The list contains typical mishearings by the speech recognizer, including German ones (“Hey Cloud”, “Klaudi”).
 enum WakeWord {
     struct Match: Equatable {
         /// The actual command starts here in the original text
@@ -14,6 +11,9 @@ enum WakeWord {
 
     /// Word sequences (already normalized: lowercase, no accents)
     static let phrases: [[String]] = [
+        ["hey", "jarvis"], ["hi", "jarvis"], ["ok", "jarvis"], ["okay", "jarvis"], ["hello", "jarvis"],
+        ["yo", "jarvis"], ["he", "jarvis"], ["hey", "jarves"], ["hey", "jarvas"], ["hey", "jarv"],
+        ["hey", "javis"], ["hey", "charvis"], ["hey", "garvis"], ["jarvis"],
         ["hey", "claude"], ["hey", "cloud"], ["hey", "claud"], ["hey", "klaud"], ["hey", "clod"], ["hey", "klod"],
         ["hey", "claudi"], ["hey", "klaudi"],
         ["oye", "claude"], ["oye", "claud"], ["oye", "clod"], ["oye", "claudi"], ["ey", "claude"], ["ei", "claude"], ["hola", "claude"],
@@ -22,10 +22,10 @@ enum WakeWord {
     ]
 
     /// Helps the speech recognizer spell these words correctly
-    static let contextualStrings = ["Hey Claude", "Oye Claude", "Claude", "Claudi"]
+    static let contextualStrings = ["Hey Jarvis", "Jarvis", "Hey Claude", "Claude"]
 
     /// Display text in the app
-    static let displayName = "“Hey Claude”, “Oye Claude” or “Claudi”"
+    static let displayName = "“Hey Jarvis”"
 
     static func normalize(_ word: String) -> String {
         word.folding(options: [.caseInsensitive, .diacriticInsensitive], locale: Locale(identifier: "en_US")).lowercased()

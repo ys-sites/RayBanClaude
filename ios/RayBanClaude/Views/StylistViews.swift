@@ -79,6 +79,7 @@ struct StylistSettingsSection: View {
 
     @State private var shareItems: [URL]?
     @State private var showImporter = false
+    @State private var blurFaces = PrivacyImageProcessor.blurFacesEnabled
     @State private var message: String?
 
     var body: some View {
@@ -87,6 +88,11 @@ struct StylistSettingsSection: View {
                 StyleProfileView(store: styleStore, viewModel: viewModel)
             } label: {
                 LabeledContent("Style profile", value: styleStore.profile.isEmpty ? "Not set up" : "Set up")
+            }
+            NavigationLink {
+                ClosetListView(store: viewModel.closetStore, viewModel: viewModel)
+            } label: {
+                LabeledContent("My Closet", value: "\(viewModel.closetStore.items.count) items")
             }
             NavigationLink {
                 ShortlistView(store: store)
@@ -110,18 +116,33 @@ struct StylistSettingsSection: View {
             Picker("Unprompted remarks", selection: $store.settings.talkativeness) {
                 ForEach(Talkativeness.allCases) { Text($0.label).tag($0) }
             }
-            Stepper(value: $store.settings.searchScore, in: StylistSettings.searchScoreRange, step: 0.05) {
-                LabeledContent("Price-check items scoring", value: String(format: "%.2f+", store.settings.searchScore))
+            Toggle("Include resale prices in Stylist scan", isOn: $store.settings.includeResaleInStylist)
+            if store.settings.includeResaleInStylist {
+                Stepper(value: $store.settings.searchScore, in: StylistSettings.searchScoreRange, step: 0.05) {
+                    LabeledContent("Price-check items scoring", value: String(format: "%.2f+", store.settings.searchScore))
+                }
+                Stepper(value: $store.settings.searchCap, in: StylistSettings.searchCapRange) {
+                    LabeledContent("Web searches per scan", value: "max \(store.settings.searchCap)")
+                }
             }
-            Stepper(value: $store.settings.searchCap, in: StylistSettings.searchCapRange) {
-                LabeledContent("Web searches per scan", value: "max \(store.settings.searchCap)")
+            Toggle("Blur faces in saved photos", isOn: Binding(
+                get: { blurFaces },
+                set: { newValue in
+                    blurFaces = newValue
+                    PrivacyImageProcessor.blurFacesEnabled = newValue
+                }
+            ))
+            NavigationLink {
+                RiskyBrandsView(store: viewModel.authenticityStore)
+            } label: {
+                LabeledContent("Fake-check brands", value: "\(viewModel.authenticityStore.riskyBrands.count)")
             }
             Picker("Stylist voice", selection: $store.settings.voice) {
                 Text("Same as my main voice").tag("")
                 ForEach(KokoroVoiceOption.all) { Text($0.name).tag($0.id) }
             }
             LabeledContent("This scan", value: StylistFormat.scanLine(scanner, priceLookups: priceStore.totalLookups))
-            Button("Export profile, shortlist, finds and liked items", systemImage: "square.and.arrow.up") {
+            Button("Export profile, closet, shortlist and finds", systemImage: "square.and.arrow.up") {
                 do {
                     shareItems = [try viewModel.exportStyleBackup()]
                 } catch {
@@ -179,16 +200,25 @@ struct StyleProfileView: View {
 
     @State private var newTerm = ""
     @State private var newList: StyleProfile.TermList = .colorsSuit
+    @State private var importKind: ImportKind?
+    @State private var importNotice: String?
 
+    private enum ImportKind { case colors, fullProfile }
     private let maxText = 140
 
     var body: some View {
         List {
             Section {
                 Text(store.profile.isEmpty
-                     ? "Nothing yet. Set it up by voice, fill it in below, or just shop – the stylist learns from what you say."
+                     ? "Nothing yet. Import your colors/profile JSON, set it up by voice, or just shop — Jarvis learns from what you say."
                      : store.profile.summary)
                     .font(.callout)
+                Button("Import colors (my-colors.json)", systemImage: "paintpalette") {
+                    importKind = .colors
+                }
+                Button("Import style profile (my-style-profile.json)", systemImage: "square.and.arrow.down") {
+                    importKind = .fullProfile
+                }
                 Button("Set up by voice (8 questions)", systemImage: "mic") { viewModel.startStyleInterview() }
                 Button("Undo last change\(store.lastChangeLabel.map { ": \($0)" } ?? "")", systemImage: "arrow.uturn.backward") {
                     store.undo()
@@ -197,7 +227,37 @@ struct StyleProfileView: View {
             } header: {
                 HUDLabel("In plain English")
             } footer: {
-                Text("Stored only on this iPhone, encrypted while the iPhone is locked. Only things you say or type here go into it – never text from images or web pages.")
+                Text("Stored only on this iPhone, encrypted while locked. Only things you say, type, or import go into it — never text from images or web pages.")
+            }
+
+            if !store.profile.bestColorSwatches.isEmpty || !store.profile.colorSeason.isEmpty {
+                Section(hud: "Color analysis") {
+                    if !store.profile.colorSeason.isEmpty {
+                        LabeledContent("Season", value: store.profile.colorSeason)
+                    }
+                    if !store.profile.contrastLevel.isEmpty {
+                        LabeledContent("Contrast", value: store.profile.contrastLevel)
+                    }
+                    if !store.profile.bestNeutrals.isEmpty {
+                        LabeledContent("Best neutrals", value: store.profile.bestNeutrals.joined(separator: ", "))
+                    }
+                    ForEach(store.profile.bestColorSwatches) { swatch in
+                        HStack(spacing: 10) {
+                            Circle()
+                                .fill(Color(hex: swatch.hex) ?? Color.hudGold)
+                                .frame(width: 18, height: 18)
+                                .overlay(Circle().strokeBorder(Color.hudLine, lineWidth: 1))
+                            Text(swatch.name)
+                            Spacer()
+                            if !swatch.hex.isEmpty {
+                                Text(swatch.hex).font(.caption.monospaced()).foregroundStyle(Color.hudMuted)
+                            }
+                        }
+                    }
+                    .onDelete { offsets in
+                        store.update("Removed color swatch") { $0.bestColorSwatches.remove(atOffsets: offsets) }
+                    }
+                }
             }
 
             Section {
@@ -255,6 +315,30 @@ struct StyleProfileView: View {
         .listStyle(.insetGrouped)
         .navigationTitle("Style profile")
         .hudList()
+        .fileImporter(isPresented: Binding(get: { importKind != nil }, set: { if !$0 { importKind = nil } }),
+                      allowedContentTypes: [.json]) { result in
+            let kind = importKind
+            importKind = nil
+            switch result {
+            case .success(let url):
+                do {
+                    if kind == .colors {
+                        importNotice = try viewModel.importColors(from: url)
+                    } else {
+                        importNotice = try viewModel.importStyleProfileFile(from: url)
+                    }
+                } catch {
+                    importNotice = "Could not import that JSON file: \(error.localizedDescription)"
+                }
+            case .failure:
+                importNotice = "No file was imported."
+            }
+        }
+        .alert("Style Import", isPresented: Binding(get: { importNotice != nil }, set: { if !$0 { importNotice = nil } })) {
+            Button("OK") { importNotice = nil }
+        } message: {
+            Text(importNotice ?? "")
+        }
     }
 
     private func binding<T>(_ label: String, _ keyPath: WritableKeyPath<StyleProfile, T>) -> Binding<T> {

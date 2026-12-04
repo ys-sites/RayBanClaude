@@ -26,12 +26,47 @@ struct LearnedTerm: Codable, Identifiable, Hashable {
     var count: Int = 1
     var firm: Bool = false
 
+    init(id: UUID = UUID(), term: String, count: Int = 1, firm: Bool = false) {
+        self.id = id
+        self.term = term
+        self.count = count
+        self.firm = firm
+    }
+
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        id = (try? c.decodeIfPresent(UUID.self, forKey: .id)) ?? UUID()
+        term = try c.decode(String.self, forKey: .term)
+        count = try c.decodeIfPresent(Int.self, forKey: .count) ?? 1
+        firm = try c.decodeIfPresent(Bool.self, forKey: .firm) ?? false
+    }
+
     var isSettled: Bool { firm || count >= StyleProfile.settleCount }
 
     /// Plain English for Settings
     var strengthLabel: String {
         if firm { return "for sure" }
         return count >= StyleProfile.settleCount ? "said \(count) times" : "mentioned once"
+    }
+}
+
+struct ColorSwatch: Codable, Identifiable, Hashable, Sendable {
+    var id = UUID()
+    var name: String
+    var hex: String
+
+    enum CodingKeys: String, CodingKey { case name, hex }
+
+    init(name: String, hex: String) {
+        self.name = name
+        self.hex = hex
+    }
+
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        id = UUID()
+        name = try c.decode(String.self, forKey: .name)
+        hex = try c.decodeIfPresent(String.self, forKey: .hex) ?? ""
     }
 }
 
@@ -42,8 +77,8 @@ struct StyleProfile: Codable, Equatable {
     static let maxTerms = 30
     /// Terms per list that go into the prompt summary
     private static let summaryTerms = 8
-    /// The summary stays well under ~300 tokens
-    private static let maxSummaryLength = 1_100
+    /// The summary stays concise for cached prompts
+    private static let maxSummaryLength = 1_650
 
     var sizeTops = ""
     var sizeJacket = ""
@@ -55,6 +90,10 @@ struct StyleProfile: Codable, Equatable {
     var fitJackets: FitPreference = .unset
     var bodyNotes = ""
     var undertone: Undertone = .unset
+    var colorSeason = ""
+    var contrastLevel = ""
+    var bestNeutrals: [String] = []
+    var bestColorSwatches: [ColorSwatch] = []
     var colorsSuit: [LearnedTerm] = []
     var colorsAvoid: [LearnedTerm] = []
     var brandsLove: [LearnedTerm] = []
@@ -63,8 +102,12 @@ struct StyleProfile: Codable, Equatable {
     var brandNotes: [LearnedTerm] = []
     var stylesLike: [LearnedTerm] = []
     var stylesDislike: [LearnedTerm] = []
-    /// US dollars per item, 0 = no limit
+    /// US/CAD dollars per item, 0 = no limit
     var budgetPerItem = 0
+    /// Plain-English summary of current wardrobe + target directions + main occasions
+    var currentStyleSummary = ""
+    var styleDirections: [String] = []
+    var occasions: [String] = []
 
     var pantsSize: String {
         switch (pantsWaist.isEmpty, pantsInseam.isEmpty) {
@@ -167,6 +210,11 @@ struct StyleProfile: Codable, Equatable {
         let body = bodyNotes.trimmingCharacters(in: .whitespacesAndNewlines)
         if !body.isEmpty { lines.append("Build: " + String(body.prefix(140)) + ".") }
         if undertone != .unset { lines.append("Skin undertone: \(undertone.rawValue).") }
+        if !colorSeason.isEmpty || !contrastLevel.isEmpty {
+            let parts = [colorSeason, contrastLevel.isEmpty ? "" : "\(contrastLevel) contrast"].filter { !$0.isEmpty }
+            lines.append("Color analysis: " + parts.joined(separator: ", ") + ".")
+        }
+        if !bestNeutrals.isEmpty { lines.append("Best neutrals: " + bestNeutrals.prefix(6).joined(separator: ", ") + ".") }
         lines.append(contentsOf: [
             Self.line("Colors that suit them", colorsSuit),
             Self.line("Colors to avoid", colorsAvoid),
@@ -176,8 +224,39 @@ struct StyleProfile: Codable, Equatable {
             Self.line("Styles they like", stylesLike),
             Self.line("Styles they dislike (never recommend)", stylesDislike),
         ].compactMap { $0 })
+        if !currentStyleSummary.isEmpty { lines.append("Current wardrobe: " + String(currentStyleSummary.prefix(240))) }
+        if !styleDirections.isEmpty {
+            lines.append("Target style directions: " + styleDirections.prefix(3).joined(separator: " | "))
+        }
+        if !occasions.isEmpty { lines.append("Main occasions: " + occasions.prefix(3).joined(separator: "; ") + ".") }
         if budgetPerItem > 0 { lines.append("Budget: up to $\(budgetPerItem) per item.") }
         return String(lines.joined(separator: "\n").prefix(Self.maxSummaryLength))
+    }
+
+    /// Spoken read-back for "Read my style back to me."
+    var spokenReadBack: String {
+        var parts: [String] = []
+        if !colorSeason.isEmpty {
+            parts.append("Your palette leans \(colorSeason)")
+        } else if undertone != .unset {
+            parts.append("Your undertone is \(undertone.rawValue)")
+        }
+        let goodColors = colorsSuit.prefix(4).map(\.term)
+        if !goodColors.isEmpty {
+            parts.append("best colors near your face include \(goodColors.joined(separator: ", "))")
+        }
+        let likes = stylesLike.prefix(4).map(\.term)
+        if !likes.isEmpty {
+            parts.append("you're building toward \(likes.joined(separator: ", "))")
+        }
+        let dislikes = stylesDislike.prefix(2).map(\.term)
+        if !dislikes.isEmpty {
+            parts.append("while steering clear of \(dislikes.joined(separator: " and "))")
+        }
+        if parts.isEmpty {
+            return "We haven't set up your style profile yet, sir. You can import your profile in Settings or say set up my style profile."
+        }
+        return "Certainly, sir. " + parts.joined(separator: "; ") + "."
     }
 
     private static func line(_ title: String, _ terms: [LearnedTerm]) -> String? {
@@ -207,6 +286,10 @@ extension StyleProfile {
         fitJackets = (try? c.decodeIfPresent(FitPreference.self, forKey: .fitJackets)) ?? d.fitJackets
         bodyNotes = try c.decodeIfPresent(String.self, forKey: .bodyNotes) ?? d.bodyNotes
         undertone = (try? c.decodeIfPresent(Undertone.self, forKey: .undertone)) ?? d.undertone
+        colorSeason = try c.decodeIfPresent(String.self, forKey: .colorSeason) ?? d.colorSeason
+        contrastLevel = try c.decodeIfPresent(String.self, forKey: .contrastLevel) ?? d.contrastLevel
+        bestNeutrals = try c.decodeIfPresent([String].self, forKey: .bestNeutrals) ?? []
+        bestColorSwatches = try c.decodeIfPresent([ColorSwatch].self, forKey: .bestColorSwatches) ?? []
         colorsSuit = try c.decodeIfPresent([LearnedTerm].self, forKey: .colorsSuit) ?? []
         colorsAvoid = try c.decodeIfPresent([LearnedTerm].self, forKey: .colorsAvoid) ?? []
         brandsLove = try c.decodeIfPresent([LearnedTerm].self, forKey: .brandsLove) ?? []
@@ -215,6 +298,94 @@ extension StyleProfile {
         stylesLike = try c.decodeIfPresent([LearnedTerm].self, forKey: .stylesLike) ?? []
         stylesDislike = try c.decodeIfPresent([LearnedTerm].self, forKey: .stylesDislike) ?? []
         budgetPerItem = try c.decodeIfPresent(Int.self, forKey: .budgetPerItem) ?? d.budgetPerItem
+        currentStyleSummary = try c.decodeIfPresent(String.self, forKey: .currentStyleSummary) ?? d.currentStyleSummary
+        styleDirections = try c.decodeIfPresent([String].self, forKey: .styleDirections) ?? []
+        occasions = try c.decodeIfPresent([String].self, forKey: .occasions) ?? []
+    }
+}
+
+// MARK: - Import my-colors.json (Upgrade 6, Part B) & my-style-profile.json
+
+struct ColorsImportFile: Codable {
+    struct NamedColor: Codable {
+        var name: String
+        var hex: String?
+        var role: String?
+        var reason: String?
+    }
+
+    var undertone: String?
+    var contrastLevel: String?
+    var season: String?
+    var bestNeutrals: [NamedColor]?
+    var bestColors: [NamedColor]?
+    var colorsToAvoid: [NamedColor]?
+
+    static func read(from url: URL) throws -> ColorsImportFile {
+        let access = url.startAccessingSecurityScopedResource()
+        defer { if access { url.stopAccessingSecurityScopedResource() } }
+        let data = try Data(contentsOf: url)
+        return try JSONDecoder().decode(ColorsImportFile.self, from: data)
+    }
+
+    func apply(to profile: inout StyleProfile) {
+        if let raw = undertone?.lowercased(), let parsed = Undertone(rawValue: raw) {
+            profile.undertone = parsed
+        }
+        if let season, !season.isEmpty { profile.colorSeason = String(season.prefix(90)) }
+        if let contrastLevel, !contrastLevel.isEmpty { profile.contrastLevel = String(contrastLevel.prefix(40)) }
+        if let neutrals = bestNeutrals {
+            profile.bestNeutrals = neutrals.map { String($0.name.prefix(40)) }
+        }
+        if let best = bestColors {
+            profile.bestColorSwatches = best.map { ColorSwatch(name: String($0.name.prefix(40)), hex: String(($0.hex ?? "").prefix(12))) }
+            for entry in best {
+                profile.learn(String(entry.name.prefix(40)), in: .colorsSuit, firm: true)
+            }
+        }
+        if let avoid = colorsToAvoid {
+            for entry in avoid {
+                profile.learn(String(entry.name.prefix(40)), in: .colorsAvoid, firm: true)
+            }
+        }
+    }
+}
+
+struct StyleProfileImportFile: Codable {
+    struct WardrobeSeed: Codable {
+        var name: String
+        var category: String
+        var colors: [String]?
+        var pattern: String?
+        var material: String?
+        var styleTags: [String]?
+        var formality: Int?
+        var season: String?
+    }
+
+    var profile: StyleProfile
+    var observedWardrobe: [WardrobeSeed]?
+
+    static func read(from url: URL) throws -> StyleProfileImportFile {
+        let access = url.startAccessingSecurityScopedResource()
+        defer { if access { url.stopAccessingSecurityScopedResource() } }
+        let data = try Data(contentsOf: url)
+        return try JSONDecoder().decode(StyleProfileImportFile.self, from: data)
+    }
+
+    func closetSeeds() -> [ClosetItem] {
+        (observedWardrobe ?? []).map { seed in
+            ClosetItem(
+                name: String(seed.name.prefix(50)),
+                category: ClosetItem.Category(rawValue: seed.category.lowercased()) ?? .top,
+                colors: seed.colors ?? ["neutral"],
+                pattern: seed.pattern ?? "solid",
+                material: seed.material ?? "",
+                styleTags: seed.styleTags ?? ["smart casual"],
+                formality: min(max(seed.formality ?? 3, 1), 5),
+                season: seed.season ?? "all-season"
+            )
+        }
     }
 }
 
@@ -386,9 +557,11 @@ struct StylistSettings: Codable, Equatable {
     var firstName = ""
     var scanSpeed: ScanSpeed = .continuous
     var talkativeness: Talkativeness = .normal
-    /// Items scoring at least this get one web search for real sold prices
+    /// Items scoring at least this get a deeper check
     var searchScore = 0.75
     var searchCap = 15
+    /// Off by default: focus on standout style, fabric and fit rather than resale prices unless asked
+    var includeResaleInStylist = false
     /// Kokoro voice of the persona ("" = the normal voice)
     var voice: String = KokoroVoiceOption.stylistDefaultId
 
@@ -438,6 +611,7 @@ extension StylistSettings {
         talkativeness = (try? c.decodeIfPresent(Talkativeness.self, forKey: .talkativeness)) ?? d.talkativeness
         searchScore = try c.decodeIfPresent(Double.self, forKey: .searchScore) ?? d.searchScore
         searchCap = try c.decodeIfPresent(Int.self, forKey: .searchCap) ?? d.searchCap
+        includeResaleInStylist = try c.decodeIfPresent(Bool.self, forKey: .includeResaleInStylist) ?? d.includeResaleInStylist
         voice = try c.decodeIfPresent(String.self, forKey: .voice) ?? d.voice
     }
 }
@@ -514,9 +688,12 @@ final class StylistStore: ObservableObject {
              evidence: PriceEvidence? = nil, verdictReason: String? = nil) -> ShortlistEntry {
         var entry = ShortlistEntry(tripId: tripId, brand: brand, item: item, color: color, location: location,
                                    resale: resale, priceEvidence: evidence, verdictReason: verdictReason)
-        if let photo, let dir = directory, let jpeg = ImageTools.jpeg(photo, maxEdge: Self.thumbnailEdge, quality: 0.7) {
-            let file = "\(entry.id.uuidString).jpg"
-            if (try? jpeg.write(to: dir.appendingPathComponent(file), options: .atomic)) != nil { entry.photoFile = file }
+        if let photo, let dir = directory {
+            let safePhoto = PrivacyImageProcessor.sanitizeForStorage(photo)
+            if let jpeg = ImageTools.jpeg(safePhoto, maxEdge: Self.thumbnailEdge, quality: 0.7) {
+                let file = "\(entry.id.uuidString).jpg"
+                if (try? jpeg.write(to: dir.appendingPathComponent(file), options: .atomic)) != nil { entry.photoFile = file }
+            }
         }
         shortlist.insert(entry, at: 0)
         saveShortlist()
@@ -582,6 +759,8 @@ struct StyleBackup: Codable {
     var finds: [ThriftFind]
     /// On-device liked/bought reference items (optional so v1 backups still import cleanly)
     var likedItems: [LikedItem]?
+    /// My Closet items (optional so older backups still import cleanly)
+    var closetItems: [ClosetItem]?
     /// Photo file name → JPEG
     var photos: [String: Data]
 
@@ -640,6 +819,16 @@ struct StyleBackup: Codable {
                 clean.brand = trim(item.brand)
                 clean.item = trim(item.item)
                 clean.color = trim(item.color)
+                if let file = item.photoFile, !isPhotoName(file) { clean.photoFile = nil }
+                return clean
+            }
+        }
+        if let closet = backup.closetItems {
+            backup.closetItems = closet.map { item in
+                var clean = item
+                clean.name = trim(item.name)
+                clean.material = trim(item.material)
+                clean.pattern = trim(item.pattern)
                 if let file = item.photoFile, !isPhotoName(file) { clean.photoFile = nil }
                 return clean
             }

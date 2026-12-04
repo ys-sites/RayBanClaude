@@ -16,7 +16,7 @@ struct MemoryView: View {
                 Section {
                     Toggle("Claude remembers things about you", isOn: $enabled)
                 } footer: {
-                    Text("Say something like \"Hey Claude, remember that my daughter's name is Mia\" – or Claude will note on its own what is important long-term. \"Forget about …\" removes it again. The list is stored only on this iPhone and is sent to Claude at the start of every conversation.")
+                    Text("Say something like \"Hey Jarvis, remember that I prefer relaxed pleated trousers\" – or Jarvis will note on its own what is important long-term. \"Forget about …\" removes it again. The list is stored only on this iPhone and is sent at the start of every conversation.")
                 }
 
                 if enabled {

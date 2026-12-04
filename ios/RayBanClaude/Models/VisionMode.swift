@@ -156,7 +156,12 @@ struct VisionMode: Identifiable, Codable, Equatable {
             icon: "sparkles",
             color: "#C8A24A",
             systemPrompt: prompt,
-            quickActions: ["Does it fit me?", "How does it look on me?", "What's on my shortlist?", "Price check"],
+            quickActions: [
+                "What should I wear to university today?",
+                "Look at this jacket. Does it fit the style I'm trying to build?",
+                "What does this go with?",
+                "Is this real?",
+            ],
             isBuiltIn: true
         )
     }

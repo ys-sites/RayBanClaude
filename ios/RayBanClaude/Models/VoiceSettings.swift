@@ -24,7 +24,7 @@ enum VoiceQuality: String, Codable, CaseIterable, Identifiable {
         case .standard:
             return "Standard: the glasses microphone stays open, so iOS keeps the glasses in phone-call mode and Claude's voice sounds muffled."
         case .highQualityPhoneMic:
-            return "High quality, iPhone mic: Claude's voice plays in full quality on the glasses, but \"Hey Claude\" is heard by the iPhone microphone – keep the phone uncovered, not deep in a pocket."
+            return "High quality, iPhone mic: Jarvis's voice plays in full quality on the glasses, but \"Hey Jarvis\" is heard by the iPhone microphone – keep the phone uncovered, not deep in a pocket."
         case .highQualityWhileSpeaking:
             return "Experimental: listens through the glasses and switches to full quality only while Claude speaks. Each switch takes a moment, listening may not resume while the iPhone is locked, and it falls back to Standard if the glasses camera reports a problem."
         }

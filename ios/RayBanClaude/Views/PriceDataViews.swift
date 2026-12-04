@@ -224,6 +224,9 @@ struct PriceEvidenceDetailView: View {
     let verdictReason: String?
     let evidence: PriceEvidence?
     let photoURL: URL?
+    var listingDraft: ListingDraft? = nil
+
+    @State private var copiedDraft = false
 
     var body: some View {
         List {
@@ -235,6 +238,30 @@ struct PriceEvidenceDetailView: View {
                         .frame(maxHeight: 240)
                         .frame(maxWidth: .infinity)
                         .clipShape(RoundedRectangle(cornerRadius: 8, style: .continuous))
+                }
+            }
+            if let draft = listingDraft {
+                Section(hud: "Listing draft") {
+                    Text(draft.title).font(.headline)
+                    if !draft.suggestedPrice.isEmpty {
+                        LabeledContent("Suggested price", value: draft.suggestedPrice)
+                    }
+                    if !draft.size.isEmpty {
+                        LabeledContent("Size", value: draft.size)
+                    }
+                    if !draft.conditionNotes.isEmpty {
+                        LabeledContent("Condition", value: draft.conditionNotes)
+                    }
+                    if !draft.description.isEmpty {
+                        Text(draft.description).font(.callout).foregroundStyle(Color.hudMuted)
+                    }
+                    Button {
+                        UIPasteboard.general.string = draft.clipboardText
+                        copiedDraft = true
+                    } label: {
+                        Label(copiedDraft ? "Copied to clipboard" : "Copy listing",
+                              systemImage: copiedDraft ? "checkmark.circle.fill" : "doc.on.doc")
+                    }
                 }
             }
             Section(hud: "Price evidence") {

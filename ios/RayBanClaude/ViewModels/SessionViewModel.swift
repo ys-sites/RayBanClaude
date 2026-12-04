@@ -7,7 +7,7 @@ import MWDATCore
 enum SessionState: String {
     case disconnected = "Disconnected"
     case idle = "Ready"
-    case standby = "Say \"Hey Claude\""
+    case standby = "Say \"Hey Jarvis\""
     case listening = "Listening"
     case thinking = "Thinking"
     case speaking = "Speaking"
@@ -84,11 +84,24 @@ final class SessionViewModel: ObservableObject {
     let likedStore = LikedItemsStore()
     /// Opt-in EventKit calendar awareness (off by default, today & tomorrow only)
     let calendarProvider = CalendarContextProvider()
+    /// My Closet: owned pieces with on-device compatibility + duplicate checks
+    let closetStore = ClosetStore()
+    /// Editable risky-brand list for guided "Is it real?" red-flag check
+    let authenticityStore = AuthenticityStore()
     private let feedbackClient = StyleFeedbackClient()
     private let quickScanClient = ThriftScanClient()
+    private let closetTagger = ClosetTaggerClient()
+    private let goesWithClient = ClosetGoesWithClient()
+    private let authClient = AuthenticityClient()
+    private let tagLookupClient = TagLookupClient()
     private var lastCalendarCheckAt: Date = .distantPast
     /// Latest ad-hoc "price check" hit so "good call" / "save it" / "I bought it" right after stores its evidence
     private var lastPriceCheckHit: ThriftScanner.Hit?
+    /// Guided fake-check session state (nil = not running)
+    @Published private(set) var authStep: AuthenticityClient.Step?
+    private var authBrand = ""
+    private var authFindings: [AuthenticityFinding] = []
+    private var authValueEstimate: Double?
     /// Voice setup of the style profile: current question (nil = not running)
     @Published private(set) var interviewStep: Int?
     /// Setup paused (silence or "stop") – "set up my style profile" continues here
@@ -364,8 +377,8 @@ final class SessionViewModel: ObservableObject {
             guard let self, self.state == .speaking else { return }
             let afterFind = self.announcedScanHit
             self.announcedScanHit = false
-            // Style profile setup: wait for the answer to the question just asked
-            if self.interviewStep != nil && self.canTalk && !self.restAfterSpeech {
+            // Style profile setup or guided fake-check: wait for the next spoken cue without wake word
+            if (self.interviewStep != nil || self.authStep != nil) && self.canTalk && !self.restAfterSpeech {
                 self.startListening(noSpeechTimeout: self.interviewAnswerTimeout)
                 return
             }
@@ -396,6 +409,10 @@ final class SessionViewModel: ObservableObject {
         speechManager.onListeningStopped = { [weak self] _ in
             guard let self, self.state == .listening else { return }
             if self.interviewStep != nil { self.pauseInterview() }
+            if self.authStep != nil {
+                self.authStep = nil
+                self.transcript.append(TranscriptMessage(role: .system, text: "🔍 Fake check cancelled (no response)"))
+            }
             self.goIdle()
         }
     }
@@ -673,6 +690,10 @@ final class SessionViewModel: ObservableObject {
             await handleInterviewAnswer(text)
             return
         }
+        if authStep != nil {
+            await handleAuthenticityResponse(text)
+            return
+        }
         if let command = StylistCommand.parse(text, inStylistMode: isStylistMode),
            await handleStylistCommand(command, text: text) {
             return
@@ -704,9 +725,11 @@ final class SessionViewModel: ObservableObject {
         processingRoute = currentRoute
         errorMessage = nil
         goIdle() // while Claude is thinking, the app keeps responding to "Hey Claude"
-        // Like Meta AI: photo only if the question needs one – otherwise the camera stays off.
-        // In Thrift mode every question is about the item in front of you.
-        let wantsPhoto = VisionIntent.needsImage(text) || isThriftMode || isStylistMode
+        let wantsPhoto = (VisionIntent.needsImage(text)
+            || isThriftMode
+            || isStylistMode
+            || Self.isStyleItemQuestion(text))
+            && !Self.isWardrobePlanningQuestion(text)
         let image = wantsPhoto ? await photoForQuestion() : nil
 
         if currentRoute == .direct {
@@ -776,7 +799,20 @@ final class SessionViewModel: ObservableObject {
             // Optional local calendar outfit/timing context (today & tomorrow only; never sent to price APIs)
             let calendarBlock = calendarProvider.chatContextBlock(for: text) ?? ""
             let effectiveQuestion = calendarBlock + text
-            let answer = try await directClient.ask(effectiveQuestion, image: image, mode: promptMode, config: config,
+            // If the user asks a wardrobe/style question from any mode, automatically supply the Jarvis Stylist + Closet prompt
+            let effectiveMode: VisionMode
+            if !isStylistMode && !isThriftMode && (Self.isWardrobePlanningQuestion(text) || Self.isStyleItemQuestion(text)) {
+                effectiveMode = VisionMode.makeStylist(prompt: StylistPrompts.chat(
+                    settings: stylistStore.settings,
+                    thrift: thriftStore.settings,
+                    profile: styleStore.profile,
+                    marketplace: priceStore.settings.marketplace,
+                    closetSummary: closetStore.compactSummary
+                ))
+            } else {
+                effectiveMode = promptMode
+            }
+            let answer = try await directClient.ask(effectiveQuestion, image: image, mode: effectiveMode, config: config,
                                                     memory: config.memoryEnabled ? memory.texts : nil) { [weak self] name, input in
                 await self?.executeDirectTool(name: name, input: input)
                     ?? DirectClaudeClient.ToolOutput(text: "App not available", isError: true)
@@ -1025,9 +1061,30 @@ final class SessionViewModel: ObservableObject {
             return VisionMode.makeStylist(prompt: StylistPrompts.chat(settings: stylistStore.settings,
                                                                       thrift: thriftStore.settings,
                                                                       profile: styleStore.profile,
-                                                                      marketplace: market))
+                                                                      marketplace: market,
+                                                                      closetSummary: closetStore.compactSummary))
         }
         return modeManager.activeMode
+    }
+
+    /// Visual style questions ("Look at this jacket. Does it fit the style I'm trying to build?")
+    private static func isStyleItemQuestion(_ text: String) -> Bool {
+        let lower = text.lowercased()
+        let cues = ["fit the style", "fit my style", "style i'm trying to build", "style i am trying to build",
+                    "suit my colors", "my color palette", "wear this with", "look on me", "does it fit me"]
+        return cues.contains(where: { lower.contains($0) })
+    }
+
+    /// Outfit-planning questions that use the saved profile & closet without needing a live camera snap.
+    private static func isWardrobePlanningQuestion(_ text: String) -> Bool {
+        let lower = text.lowercased()
+        let visualCues = ["look at", "this jacket", "this shirt", "this sweater", "this coat", "this pant",
+                          "these pants", "this one", "see", "on me", "fit me", "tag", "holding", "in front"]
+        if visualCues.contains(where: { lower.contains($0) }) { return false }
+        let planCues = ["what should i wear", "wear to university", "wear to class", "wear to school",
+                        "going out with friends", "after class", "what should i change", "outfit for",
+                        "my wardrobe", "my closet", "my style"]
+        return planCues.contains(where: { lower.contains($0) })
     }
 
     private func setupThrift() {
@@ -1216,12 +1273,20 @@ final class SessionViewModel: ObservableObject {
             return
         }
         let isBought = command == .boughtIt
+        let draft = isBought ? ListingDraft.make(
+            brand: recent?.result.brand ?? "",
+            item: recent?.result.item ?? "",
+            conditionNotes: recent?.result.conditionWarning.isEmpty == false ? recent!.result.conditionWarning : "Pre-owned, good condition",
+            evidence: recent?.evidence,
+            resale: recent?.result.resale ?? ""
+        ) : nil
         thriftStore.addFind(brand: recent?.result.brand ?? "", item: recent?.result.item ?? "",
                             resale: recent?.result.resale ?? "", verdict: isBought ? .bought : .none,
-                            photo: photo, evidence: recent?.evidence, verdictReason: recent?.verdictReason)
+                            photo: photo, evidence: recent?.evidence, verdictReason: recent?.verdictReason,
+                            listingDraft: draft)
         likedStore.add(brand: recent?.result.brand ?? "", item: recent?.result.item ?? "", color: "",
                        action: isBought ? .bought : .saved, photo: photo)
-        announce(isBought ? "Saved to your bought items." : "Saved.")
+        announce(isBought ? "Saved to your bought items with a listing draft, sir." : "Saved, sir.")
     }
 
     /// Calendar time warnings while scanning (opt-in, today & tomorrow only, checked every 30 s)
@@ -1376,6 +1441,8 @@ final class SessionViewModel: ObservableObject {
         scanner.profile = { [weak self] in self?.styleStore.profile ?? StyleProfile() }
         scanner.marketplace = { [weak self] in self?.priceStore.settings.marketplace ?? .ebayCA }
         scanner.calendarHint = { [weak self] in self?.calendarProvider.scanHint() }
+        scanner.closetItems = { [weak self] in self?.closetStore.items ?? [] }
+        scanner.isRiskyBrand = { [weak self] brand in self?.authenticityStore.isRiskyBrand(brand) ?? false }
         scanner.hasRealPriceSources = { [weak self] in self?.priceStore.settings.hasAnyPriceSource ?? false }
         scanner.apiKey = { [weak self] in self?.config.anthropicAPIKey ?? "" }
         scanner.lookupPrice = { [weak self] brand, item, size, photo in
@@ -1424,6 +1491,7 @@ final class SessionViewModel: ObservableObject {
             .sink { [weak self] settings in
                 guard let self else { return }
                 self.applyPersonaVoice(modeId: self.modeManager.activeMode.id, settings: settings)
+                self.stylistScanner.refreshPrompt()
             }
             .store(in: &cancellables)
         styleStore.$profile
@@ -1556,16 +1624,26 @@ final class SessionViewModel: ObservableObject {
         switch command {
         case .setupProfile:
             startStyleInterview()
+        case .readStyle:
+            announce(styleStore.profile.spokenReadBack, note: false)
         case .start:
             startStylistScan()
         case .stop:
-            if stylistScanner.isScanning { stopStylistScan() } else { announce("The stylist isn't scanning right now.") }
+            if stylistScanner.isScanning { stopStylistScan() } else { announce("The stylist isn't scanning right now, sir.") }
         case .saveIt:
             await saveToShortlist(bought: false)
         case .boughtIt:
             await saveToShortlist(bought: true)
         case .priceCheck:
             await runLivePriceCheck(stylist: true)
+        case .addToCloset:
+            await addCurrentViewToCloset()
+        case .goesWith:
+            await handleGoesWith()
+        case .isItReal:
+            await startAuthenticityCheck()
+        case .whoMadeThis:
+            await handleWhoMadeThis()
         case .whereWasIt:
             announce(whereWasIt(), note: false)
         case .readShortlist:
@@ -1602,8 +1680,16 @@ final class SessionViewModel: ObservableObject {
                                      location: location, resale: resale, photo: photo,
                                      evidence: evidence, verdictReason: reason)
         if bought {
+            let draft = ListingDraft.make(
+                brand: brand,
+                item: itemName,
+                color: color,
+                conditionNotes: item?.warning.isEmpty == false ? item!.warning : "Pre-owned, good condition",
+                evidence: evidence,
+                resale: resale
+            )
             thriftStore.addFind(brand: brand, item: itemName, resale: resale, verdict: .bought,
-                                photo: photo, evidence: evidence, verdictReason: reason)
+                                photo: photo, evidence: evidence, verdictReason: reason, listingDraft: draft)
         }
         likedStore.add(brand: brand, item: itemName, color: color,
                        action: bought ? .bought : .saved, photo: photo)
@@ -1762,7 +1848,217 @@ final class SessionViewModel: ObservableObject {
         transcript.append(TranscriptMessage(role: .system, text: "🧠 Profile setup paused – say \"set up my style profile\" to carry on"))
     }
 
-    // MARK: Backup (profile + shortlist + finds in one file)
+    // MARK: My Closet, Tag Reading & Guided Authenticity Check (Upgrades 6 & 7)
+
+    /// Catalogs an image into My Closet using one small Haiku call (thinking off).
+    func addClosetItem(from image: UIImage) async -> String {
+        guard config.hasDirectKey else {
+            return "Add your Claude API key in Settings → No PC first."
+        }
+        do {
+            let (tagged, usage) = try await closetTagger.tag(image: image, apiKey: config.anthropicAPIKey)
+            sessionUsage.add(usage)
+            guard let tagged else { return "Couldn't identify that garment clearly — try better lighting." }
+            let saved = closetStore.add(tagged, photo: image)
+            transcript.append(TranscriptMessage(role: .system, text: "🧥 Added to My Closet: \(saved.summaryLine)"))
+            return "Added \(saved.summaryLine) to My Closet."
+        } catch {
+            return "Couldn't reach Claude to catalog that piece."
+        }
+    }
+
+    private func addCurrentViewToCloset() async {
+        guard config.hasDirectKey else {
+            announce("Adding to your closet needs your Claude API key under Settings, No PC, sir.")
+            return
+        }
+        var photo = rayBanManager.isRunning ? rayBanManager.latestImage : nil
+        if photo == nil, let data = await photoForQuestion() { photo = UIImage(data: data) }
+        guard let photo else {
+            announce("I couldn't capture a clear photo to add to your closet, sir.")
+            return
+        }
+        let message = await addClosetItem(from: photo)
+        announce(stylistStore.settings.polite(message.trimmingCharacters(in: CharacterSet(charactersIn: "."))), note: false)
+    }
+
+    private func handleGoesWith() async {
+        guard !closetStore.items.isEmpty else {
+            announce("Your closet is empty so far, sir. Add a few staples in Settings or import your style profile.")
+            return
+        }
+        let seen = stylistScanner.currentItem()
+        if let seen {
+            // Fast, free on-device check first
+            let compat = ClosetCompatibility.evaluate(
+                category: seen.item.closetCategory,
+                name: seen.item.item,
+                colors: seen.item.color.isEmpty ? [] : [seen.item.color],
+                styleTags: [],
+                formality: seen.item.formality,
+                closet: closetStore.items
+            )
+            // Follow with one compact text-only Haiku call (<300 tokens, no photos) when API key is available
+            if config.hasDirectKey {
+                let desc = [seen.item.color, seen.item.brand, seen.item.item, seen.item.feature].filter { !$0.isEmpty }.joined(separator: " ")
+                if let (reply, usage) = try? await goesWithClient.check(
+                    itemDescription: desc,
+                    closetSummary: closetStore.compactSummary,
+                    profileSummary: styleStore.profile.summary,
+                    addressPrompt: stylistStore.settings.promptAddress,
+                    apiKey: config.anthropicAPIKey
+                ), !reply.isEmpty {
+                    addStylistUsage(usage)
+                    transcript.append(TranscriptMessage(role: .assistant, text: reply))
+                    announce(reply, note: false)
+                    return
+                }
+            }
+            if let hint = compat.spokenHint {
+                announce("\(stylistStore.settings.addressPrefix)\(hint)", note: false)
+                return
+            }
+        }
+        // No active scan item: snap a photo and let Jarvis evaluate with closet context
+        guard config.hasDirectKey else {
+            announce("I need your Claude API key to inspect a new item, sir.")
+            return
+        }
+        let image = await photoForQuestion()
+        await sendDirect(text: "What does this go with in my closet, and do I already own something too similar?", image: image)
+    }
+
+    private func handleWhoMadeThis() async {
+        guard config.hasDirectKey else {
+            announce("Looking up a manufacturer tag needs your Claude API key, sir.")
+            return
+        }
+        var photo = rayBanManager.isRunning ? rayBanManager.latestImage : nil
+        if photo == nil, let data = await photoForQuestion() { photo = UIImage(data: data) }
+        guard let photo else {
+            announce("I couldn't capture the tag, sir.")
+            return
+        }
+        let insights = TagReader.inspect(image: photo, profile: styleStore.profile)
+        let labelBrand = stylistScanner.currentItem()?.item.brand ?? thriftScanner.lastScan?.result.brand
+        if insights.rnNumber != nil || insights.caNumber != nil {
+            do {
+                let (reply, usage) = try await tagLookupClient.lookup(
+                    rn: insights.rnNumber,
+                    ca: insights.caNumber,
+                    labelBrand: labelBrand,
+                    addressPrompt: stylistStore.settings.promptAddress,
+                    apiKey: config.anthropicAPIKey
+                )
+                addStylistUsage(usage)
+                let extra = insights.briefSummary.isEmpty ? "" : " (\(insights.briefSummary))"
+                transcript.append(TranscriptMessage(role: .assistant, text: reply + extra))
+                announce(reply, note: false)
+                return
+            } catch {
+                print("[TagReader] Lookup failed: \(error)")
+            }
+        }
+        if !insights.briefSummary.isEmpty {
+            let line = "\(stylistStore.settings.addressPrefix)I couldn't see an RN or CA number, but the tag shows \(insights.briefSummary)."
+            announce(line, note: false)
+        } else {
+            announce("Hold the care tag a little closer so I can read the RN or CA number, sir.")
+        }
+    }
+
+    private func startAuthenticityCheck() async {
+        guard config.hasDirectKey else {
+            announce("The authenticity red-flag check needs your Claude API key under Settings, No PC, sir.")
+            return
+        }
+        let seen = stylistScanner.currentItem()
+        authBrand = seen?.item.brand ?? thriftScanner.lastScan?.result.brand ?? ""
+        authValueEstimate = seen?.evidence?.median ?? seen?.item.resaleEstimate ?? thriftScanner.lastScan?.evidence?.median
+        authFindings = []
+        authStep = .logo
+        transcript.append(TranscriptMessage(role: .system, text: "🔍 Fake check started (4 close-ups: logo, neck tag, care tag, hardware)"))
+        askInterview(AuthenticityClient.Step.logo.promptLine)
+    }
+
+    private func handleAuthenticityResponse(_ text: String) async {
+        guard let step = authStep else { return }
+        transcript.append(TranscriptMessage(role: .user, text: text))
+        if StylistCommand.isStop(text) {
+            finishAuthenticityCheck()
+            return
+        }
+        if !StylistCommand.isSkip(text) {
+            let wantPhone = text.lowercased().contains("phone")
+            var data = wantPhone ? await iPhoneFallbackPhoto() : await activeSource.capturePhoto()
+            if data == nil, !wantPhone { data = await iPhoneFallbackPhoto() }
+            guard let data, let image = UIImage(data: data) else {
+                askInterview("I couldn't capture that close-up, sir. Try again or say skip.")
+                return
+            }
+            // Blur gate: close-up stitching requires high sharpness; prompt iPhone camera if soft
+            if !wantPhone,
+               let detail = GrayThumbnail(image, side: GrayThumbnail.sharpnessSide),
+               detail.sharpness < AuthenticityClient.minCloseUpSharpness {
+                askInterview("That shot is too blurry for stitching, sir. Use your phone camera for this one, then say phone.")
+                return
+            }
+            do {
+                let (finding, usage) = try await authClient.inspectCloseUp(
+                    image: image, step: step, brandHint: authBrand, apiKey: config.anthropicAPIKey
+                )
+                addStylistUsage(usage)
+                if let finding {
+                    authFindings.append(finding)
+                    let reasonLine = finding.reasons.joined(separator: "; ")
+                    transcript.append(TranscriptMessage(role: .system,
+                        text: "🔍 \(step.shortLabel.capitalized): \(finding.rating.rawValue)" + (reasonLine.isEmpty ? "" : " – \(reasonLine)")))
+                }
+            } catch {
+                transcript.append(TranscriptMessage(role: .system, text: "🔍 Close-up check failed – moving on"))
+            }
+        }
+        if let next = AuthenticityClient.Step(rawValue: step.rawValue + 1) {
+            authStep = next
+            askInterview(next.promptLine)
+        } else {
+            finishAuthenticityCheck()
+        }
+    }
+
+    private func finishAuthenticityCheck() {
+        authStep = nil
+        guard !authFindings.isEmpty else {
+            announce("Fake check cancelled, sir.")
+            return
+        }
+        let verdict = AuthenticityClient.combine(
+            authFindings,
+            estimatedValue: authValueEstimate,
+            addressPrefix: stylistStore.settings.addressPrefix
+        )
+        transcript.append(TranscriptMessage(role: .assistant, text: "🔍 \(verdict)"))
+        announce(verdict, note: false)
+    }
+
+    // MARK: Import my-colors.json & my-style-profile.json
+
+    func importColors(from url: URL) throws -> String {
+        let imported = try ColorsImportFile.read(from: url)
+        styleStore.update("Imported color palette") { imported.apply(to: &$0) }
+        let count = imported.bestColors?.count ?? 0
+        return "Imported your color palette (\(imported.season ?? "custom"), \(count) best colors)."
+    }
+
+    func importStyleProfileFile(from url: URL) throws -> String {
+        let imported = try StyleProfileImportFile.read(from: url)
+        styleStore.replace(with: imported.profile)
+        let seeds = imported.closetSeeds()
+        if !seeds.isEmpty { closetStore.merge(seeds) }
+        return "Imported your style profile and seeded \(seeds.count) closet staples."
+    }
+
+    // MARK: Backup (profile + shortlist + finds + liked items + closet in one file)
 
     func exportStyleBackup() throws -> URL {
         var photos = thriftStore.photoData()
@@ -1774,9 +2070,12 @@ final class SessionViewModel: ObservableObject {
         for (file, data) in likedStore.photoData() {
             photos[file] = data
         }
+        for (file, data) in closetStore.photoData() {
+            photos[file] = data
+        }
         let backup = StyleBackup(profile: styleStore.profile, stylist: stylistStore.settings,
                                  shortlist: stylistStore.shortlist, finds: thriftStore.finds,
-                                 likedItems: likedStore.items, photos: photos)
+                                 likedItems: likedStore.items, closetItems: closetStore.items, photos: photos)
         return try backup.write()
     }
 
@@ -1793,7 +2092,11 @@ final class SessionViewModel: ObservableObject {
         if let liked = backup.likedItems {
             likedStore.merge(liked, photos: backup.photos)
         }
-        return "Restored your style profile, \(backup.shortlist.count) shortlist items, \(backup.finds.count) finds and \(likedCount) liked items."
+        let closetCount = backup.closetItems?.count ?? 0
+        if let closet = backup.closetItems {
+            closetStore.merge(closet, photos: backup.photos)
+        }
+        return "Restored your style profile, \(backup.shortlist.count) shortlist items, \(backup.finds.count) finds, \(likedCount) liked items and \(closetCount) closet pieces."
     }
 
     // MARK: - History

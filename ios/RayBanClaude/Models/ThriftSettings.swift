@@ -175,6 +175,47 @@ extension ThriftSettings {
 
 // MARK: - Finds log
 
+/// Simple listing draft saved on "I bought it" – ready to copy to clipboard (never auto-posted).
+struct ListingDraft: Codable, Equatable, Hashable, Sendable {
+    var title: String
+    var description: String
+    var size: String
+    var conditionNotes: String
+    var suggestedPrice: String
+
+    var clipboardText: String {
+        var lines = [title]
+        if !suggestedPrice.isEmpty { lines.append("Suggested price: \(suggestedPrice)") }
+        if !size.isEmpty { lines.append("Size: \(size)") }
+        if !conditionNotes.isEmpty { lines.append("Condition: \(conditionNotes)") }
+        if !description.isEmpty { lines.append("\n\(description)") }
+        return lines.joined(separator: "\n")
+    }
+
+    static func make(brand: String, item: String, color: String = "", size: String = "",
+                     conditionNotes: String = "Pre-owned, good condition", evidence: PriceEvidence?, resale: String) -> ListingDraft {
+        let title = [brand, color, item, size].filter { !$0.isEmpty }.joined(separator: " ")
+        let suggested: String
+        if let ev = evidence, ev.median > 0 {
+            suggested = "\(ev.currencySymbol)\(Int(ev.median.rounded())) (\(ev.displayRange))"
+        } else {
+            suggested = resale
+        }
+        let desc = [
+            title.isEmpty ? "Pre-owned menswear piece." : "\(title).",
+            conditionNotes.isEmpty ? "" : "Condition: \(conditionNotes).",
+            "Cleaned and inspected. Ships promptly from Montreal.",
+        ].filter { !$0.isEmpty }.joined(separator: " ")
+        return ListingDraft(
+            title: title.isEmpty ? "Pre-owned menswear item" : title,
+            description: desc,
+            size: size,
+            conditionNotes: conditionNotes,
+            suggestedPrice: suggested
+        )
+    }
+}
+
 struct ThriftFind: Codable, Identifiable, Hashable {
     enum Verdict: String, Codable {
         case good, bad, bought, none
@@ -200,6 +241,8 @@ struct ThriftFind: Codable, Identifiable, Hashable {
     /// Real or estimated market evidence and eBay links from Upgrade 4
     var priceEvidence: PriceEvidence?
     var verdictReason: String?
+    /// Optional listing draft created when user says "I bought it" (Upgrade 7, Part D)
+    var listingDraft: ListingDraft?
 }
 
 /// Thrift settings and the local finds log (photos stay on this iPhone until exported).
@@ -242,13 +285,16 @@ final class ThriftStore: ObservableObject {
     }
 
     func addFind(brand: String, item: String, resale: String, verdict: ThriftFind.Verdict, photo: UIImage?,
-                 evidence: PriceEvidence? = nil, verdictReason: String? = nil) {
+                 evidence: PriceEvidence? = nil, verdictReason: String? = nil, listingDraft: ListingDraft? = nil) {
         var find = ThriftFind(brand: brand, item: item, resale: resale, verdict: verdict,
-                              priceEvidence: evidence, verdictReason: verdictReason)
-        if let photo, let dir = findsDirectory, let jpeg = Self.thumbnail(photo) {
-            let file = "\(find.id.uuidString).jpg"
-            if (try? jpeg.write(to: dir.appendingPathComponent(file), options: .atomic)) != nil {
-                find.photoFile = file
+                              priceEvidence: evidence, verdictReason: verdictReason, listingDraft: listingDraft)
+        if let photo, let dir = findsDirectory {
+            let safePhoto = PrivacyImageProcessor.sanitizeForStorage(photo)
+            if let jpeg = Self.thumbnail(safePhoto) {
+                let file = "\(find.id.uuidString).jpg"
+                if (try? jpeg.write(to: dir.appendingPathComponent(file), options: .atomic)) != nil {
+                    find.photoFile = file
+                }
             }
         }
         finds.insert(find, at: 0)
