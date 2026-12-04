@@ -790,8 +790,8 @@ final class RayBanManager: NSObject, ObservableObject, FrameSource {
                 // POV recording reads the same stream the AI sees — one camera
                 // session, no competing capture. `frame.sampleBuffer` is the
                 // compressed HEVC frame the recorder passes through untouched.
-                if self.recordingActive, let sampleBuffer = frame.sampleBuffer {
-                    self.onVideoSampleBuffer?(sampleBuffer)
+                if self.recordingActive {
+                    self.onVideoSampleBuffer?(frame.sampleBuffer)
                 }
                 self.latestScanImage = image
                 if !self.loggedVideoFrameGeometry {
