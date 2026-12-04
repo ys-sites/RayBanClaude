@@ -159,6 +159,22 @@ final class SessionViewModel: ObservableObject {
     private let lastPhotoValidity: TimeInterval = 120
     /// Route of the question currently being processed
     private var processingRoute: Route = .none
+    /// Phone-only mode: no glasses connected, Jarvis runs on the iPhone alone
+    /// (iPhone mic/speaker, iPhone camera). True when the iPhone camera is the
+    /// active source and no glasses are linked.
+    var isPhoneOnly: Bool { activeFrameSource == .iPhone && !rayBanManager.hasActiveDevice }
+    /// A glasses connect/disconnect that arrived mid-request or mid-scan: the
+    /// switch is applied for the NEXT request, never interrupting work in flight.
+    private var pendingFrameSource: FrameSourceType?
+    /// Which camera a live scan is running on (nil = no live scan running)
+    private var liveScanSource: FrameSourceType?
+    /// Feeds iPhone viewfinder frames to a live-scan pause detector (phone-only scans)
+    private var phoneScanPumpTask: Task<Void, Never>?
+    /// One-shot: the next close-up comes from the iPhone camera even though the
+    /// glasses are connected ("use your phone camera for this one, then say phone")
+    private var preferPhoneCloseUp = false
+    /// A photo capture is in flight – the frame source must not switch mid-capture
+    private var isCapturing = false
     /// After this announcement go straight back to rest (no follow-up listening) – e.g. "Thrift mode on."
     private var restAfterSpeech = false
     /// A scan find was just announced – listen briefly for "good call" / "bad call" afterwards
@@ -297,8 +313,10 @@ final class SessionViewModel: ObservableObject {
             .sink { [weak self] remote in self?.viaTailscale = remote }
             .store(in: &cancellables)
 
-        rayBanManager.$hasActiveDevice.removeDuplicates().sink { [weak self] connected in
-            DispatchQueue.main.async { self?.activeFrameSource = connected ? .rayBan : .iPhone }
+        rayBanManager.$hasActiveDevice.removeDuplicates().sink { [weak self] _ in
+            // Glasses connected/disconnected: re-pick the camera, but a reconnect
+            // mid-request or mid-scan switches for the NEXT request only (see refreshCameraSource)
+            DispatchQueue.main.async { self?.refreshCameraSource() }
         }.store(in: &cancellables)
 
         // Glasses paired later → use the glasses from now on
@@ -695,7 +713,62 @@ final class SessionViewModel: ObservableObject {
 
     func refreshCameraSource() {
         let selected = FrameSourceType.preferred(glassesConnected: rayBanManager.glassesConnected)
+        if selected != activeFrameSource,
+           isCapturing || thriftScanner.isScanning || stylistScanner.isScanning {
+            // Glasses connected/disconnected mid-capture or mid-scan: switch back
+            // for the NEXT request, never interrupt the work in flight.
+            pendingFrameSource = selected
+            return
+        }
+        pendingFrameSource = nil
         if activeFrameSource != selected { activeFrameSource = selected }
+    }
+
+    /// Applies a frame-source switch that was deferred while a request or scan was in flight.
+    private func applyPendingFrameSource() {
+        guard let pending = pendingFrameSource else { return }
+        pendingFrameSource = nil
+        if activeFrameSource != pending { activeFrameSource = pending }
+    }
+
+    /// Current frame from whichever camera is active — the glasses scan image,
+    /// or the iPhone viewfinder frame.
+    private func activeScanImage() -> UIImage? {
+        if activeFrameSource == .rayBan { return rayBanManager.latestScanImage }
+        guard let data = cameraManager.latestFrame else { return nil }
+        return UIImage(data: data)
+    }
+
+    /// Starts the iPhone camera for a live scan (it already runs as the viewfinder
+    /// while the app is open) and waits until frames arrive.
+    private func startPhoneCameraForScan() async -> Bool {
+        if cameraManager.isRunning { return true }
+        guard (try? cameraManager.start()) != nil else { return false }
+        for _ in 0..<20 where !cameraManager.isRunning {
+            try? await Task.sleep(nanoseconds: 100_000_000)
+        }
+        try? await Task.sleep(nanoseconds: 500_000_000)
+        return cameraManager.isRunning
+    }
+
+    /// Feeds iPhone viewfinder frames to a live-scan pause detector at 2 fps.
+    /// Picture-stillness works without glasses IMU; `currentYaw` / `currentHeadRollDegrees`
+    /// stay nil on the phone and are handled as missing by the callers.
+    private func startPhoneScanPump(detector: PauseDetector) {
+        stopPhoneScanPump()
+        phoneScanPumpTask = Task { [weak self] in
+            while !Task.isCancelled {
+                if let self, let image = self.activeScanImage() {
+                    detector.receiveFrame(image)
+                }
+                try? await Task.sleep(nanoseconds: 500_000_000)
+            }
+        }
+    }
+
+    private func stopPhoneScanPump() {
+        phoneScanPumpTask?.cancel()
+        phoneScanPumpTask = nil
     }
 
     private func switchFrameSource() {
@@ -983,12 +1056,11 @@ final class SessionViewModel: ObservableObject {
     /// Captures a photo, applies eye-level calibration + face-blurring when from the glasses,
     /// stores the side-by-side pair in `chatCaptureStore`, and returns the exact JPEG sent to Claude.
     private func capturePreparedPhoto(mode: GazeTargetMode, modeLabel: String,
-                                      preferHighRes: Bool = false) async -> (data: Data, image: UIImage, captureId: UUID)? {
-        refreshCameraSource()
-        let fromGlasses = activeFrameSource == .rayBan
-        let rawData = await captureRawPhoto(highResolution: preferHighRes)
-        guard let rawData, let rawUI = UIImage(data: rawData) else { return nil }
-        return prepareAndRecordImage(rawUI, mode: mode, modeLabel: modeLabel, fromGlasses: fromGlasses)
+                                      preferHighRes: Bool = false, forceIPhone: Bool = false) async -> (data: Data, image: UIImage, captureId: UUID, source: FrameSourceType)? {
+        let raw = await captureRawPhoto(highResolution: preferHighRes, forceIPhone: forceIPhone)
+        guard let raw, let rawUI = UIImage(data: raw.data) else { return nil }
+        guard let prepared = prepareAndRecordImage(rawUI, mode: mode, modeLabel: modeLabel, fromGlasses: raw.source == .rayBan) else { return nil }
+        return (prepared.data, prepared.image, prepared.captureId, raw.source)
     }
 
     /// Prepares an existing UIImage at eye level (if from glasses), blurs faces, records into `chatCaptureStore`,
@@ -1091,12 +1163,18 @@ final class SessionViewModel: ObservableObject {
         return prepared.data
     }
 
-    private func captureRawPhoto(highResolution: Bool = false) async -> Data? {
+    /// Returns the raw photo AND the camera it actually came from — never infer the
+    /// source from separate mutable connection state afterwards (it can change mid-capture).
+    /// `forceIPhone` takes a one-shot close-up from the iPhone camera even when the
+    /// glasses are connected (authenticity/condition "say phone").
+    private func captureRawPhoto(highResolution: Bool = false, forceIPhone: Bool = false) async -> (data: Data, source: FrameSourceType)? {
         refreshCameraSource()
-        if activeFrameSource == .rayBan {
+        isCapturing = true
+        defer { isCapturing = false }
+        if !forceIPhone, activeFrameSource == .rayBan {
             if !rayBanManager.isRunning { try? rayBanManager.start() }
             switch await rayBanManager.capturePhotoResult(highResolution: highResolution) {
-            case .success(let data): return data
+            case .success(let data): return (data, .rayBan)
             case .failure(let failure):
                 notice = failure.message
                 transcript.append(TranscriptMessage(role: .system, text: failure.message))
@@ -1121,7 +1199,7 @@ final class SessionViewModel: ObservableObject {
         if let photo, let image = UIImage(data: photo) {
             CameraDiagnostics.shared.log("source=iPhone pixels=\(image.cgImage?.width ?? 0)x\(image.cgImage?.height ?? 0) orientation=\(image.imageOrientation.rawValue)")
         }
-        return photo
+        return photo.map { ($0, .iPhone) }
     }
 
     /// No PC: directly to the Claude API; phone actions and photos run locally
@@ -1324,6 +1402,7 @@ final class SessionViewModel: ObservableObject {
         watchdog = nil
         isProcessing = false
         if state == .thinking { state = restingState }
+        applyPendingFrameSource()
     }
 
     /// The app used to get stuck on "Thinking" forever without a reply.
@@ -1485,11 +1564,14 @@ final class SessionViewModel: ObservableObject {
 
     private func setupThrift() {
         let scanner = thriftScanner
-        scanner.currentImage = { [weak self] in self?.rayBanManager.latestScanImage }
+        scanner.currentImage = { [weak self] in self?.activeScanImage() }
         scanner.cameraRunning = { [weak self] in
-            guard let glasses = self?.rayBanManager else { return false }
-            glasses.keepScanCameraAlive()
-            return glasses.isRunning
+            guard let self else { return false }
+            if self.activeFrameSource == .rayBan {
+                self.rayBanManager.keepScanCameraAlive()
+                return self.rayBanManager.isRunning
+            }
+            return self.cameraManager.isRunning
         }
         scanner.mayScanNow = { [weak self] in
             guard let self else { return false }
@@ -1549,11 +1631,16 @@ final class SessionViewModel: ObservableObject {
 
         rayBanManager.$hingesOpen
             .removeDuplicates()
-            .sink { [weak self] open in if open == false { self?.thriftScanner.stop(.glassesFolded) } }
+            .sink { [weak self] open in
+                // A phone-only scan does not depend on the glasses – leave it running
+                if open == false, self?.liveScanSource == .rayBan { self?.thriftScanner.stop(.glassesFolded) }
+            }
             .store(in: &cancellables)
         rayBanManager.$donned
             .removeDuplicates()
-            .sink { [weak self] worn in if worn == false { self?.thriftScanner.stop(.glassesOff) } }
+            .sink { [weak self] worn in
+                if worn == false, self?.liveScanSource == .rayBan { self?.thriftScanner.stop(.glassesOff) }
+            }
             .store(in: &cancellables)
         modeManager.$activeMode
             .map(\.id)
@@ -1572,24 +1659,53 @@ final class SessionViewModel: ObservableObject {
             announce("Thrift scanning needs your Claude API key. Add it in Settings under No PC.")
             return
         }
-        guard activeFrameSource == .rayBan, rayBanManager.isRegistered else {
-            announce("Thrift scanning needs the Ray-Ban glasses connected.")
-            return
+        // Glasses path still needs the glasses registered; the iPhone camera
+        // scans on its own when no glasses are connected (phone-only mode).
+        if activeFrameSource == .rayBan {
+            guard rayBanManager.isRegistered else {
+                announce("Thrift scanning needs the Ray-Ban glasses connected.")
+                return
+            }
         }
+        liveScanSource = activeFrameSource
         if !isThriftMode { modeManager.setActiveMode(VisionMode.thrift) }
-        notice = "Starting the glasses camera …"
+        notice = activeFrameSource == .rayBan ? "Starting the glasses camera …" : "Starting the iPhone camera …"
         goIdle()
         Task { [weak self] in
             guard let self else { return }
+            if self.activeFrameSource == .iPhone {
+                // Phone-only scan: iPhone camera + frame pump to the pause detector.
+                let started = await self.startPhoneCameraForScan()
+                self.notice = nil
+                guard started else {
+                    self.liveScanSource = nil
+                    self.announce("The iPhone camera did not start, so thrift mode is off.")
+                    return
+                }
+                guard self.isThriftMode else {
+                    self.liveScanSource = nil
+                    return
+                }
+                self.priceStore.resetSessionCounts()
+                self.calendarProvider.resetSessionWarnings()
+                self.usageTracker.scanStarted()
+                self.startPhoneScanPump(detector: self.thriftScanner.detector)
+                self.thriftScanner.start()
+                self.transcript.append(TranscriptMessage(role: .system, text: "🏷 Thrift mode on – scanning with the iPhone camera (2 fps, On pause)"))
+                self.announce("Thrift mode on — with the iPhone camera.", note: false)
+                return
+            }
             let started = await self.rayBanManager.beginScanning(detector: self.thriftScanner.detector, lowFrameRate: true)
             self.notice = nil
             guard started else {
+                self.liveScanSource = nil
                 self.announce("The glasses camera did not start, so thrift mode is off.")
                 return
             }
             // Stopped or switched mode while the camera was starting
             guard self.isThriftMode, self.rayBanManager.scanning else {
                 self.rayBanManager.endScanning()
+                self.liveScanSource = nil
                 return
             }
             self.priceStore.resetSessionCounts()
@@ -1603,20 +1719,27 @@ final class SessionViewModel: ObservableObject {
 
     /// Stop button and "stop thrift mode" / "stop scanning"
     func stopThriftScan() {
+        stopPhoneScanPump()
         if thriftScanner.isScanning {
+            // onStop → thriftScanStopped clears liveScanSource + ends the glasses session
             thriftScanner.stop(.user)
         } else {
-            rayBanManager.endScanning() // still starting up
+            if liveScanSource == .rayBan { rayBanManager.endScanning() } // still starting up
+            liveScanSource = nil
         }
     }
 
     private func thriftScanStopped(_ reason: ThriftScanner.StopReason) {
+        stopPhoneScanPump()
         usageTracker.scanStopped()
-        rayBanManager.endScanning()
+        // Only end the glasses session when the scan actually ran on the glasses
+        if liveScanSource == .rayBan { rayBanManager.endScanning() }
+        liveScanSource = nil
         transcript.append(TranscriptMessage(role: .system, text: "🏷 \(reason.note)"))
         // Don't talk over an answer that is on its way – the transcript line is enough then
         guard !isProcessing else { return }
         announce(reason == .idleTimeout ? "Camera resting after a minute idle, sir." : "Thrift mode off.", note: false)
+        applyPendingFrameSource()
     }
 
     /// Speak a short status line, then go back to rest (no follow-up listening)
@@ -1886,11 +2009,14 @@ final class SessionViewModel: ObservableObject {
 
     private func setupStylist() {
         let scanner = stylistScanner
-        scanner.currentImage = { [weak self] in self?.rayBanManager.latestScanImage }
+        scanner.currentImage = { [weak self] in self?.activeScanImage() }
         scanner.cameraRunning = { [weak self] in
-            guard let glasses = self?.rayBanManager else { return false }
-            glasses.keepScanCameraAlive()
-            return glasses.isRunning
+            guard let self else { return false }
+            if self.activeFrameSource == .rayBan {
+                self.rayBanManager.keepScanCameraAlive()
+                return self.rayBanManager.isRunning
+            }
+            return self.cameraManager.isRunning
         }
         scanner.maySpeakNow = { [weak self] in
             guard let self else { return false }
@@ -1969,11 +2095,16 @@ final class SessionViewModel: ObservableObject {
 
         rayBanManager.$hingesOpen
             .removeDuplicates()
-            .sink { [weak self] open in if open == false { self?.stylistScanner.stop(.glassesFolded) } }
+            .sink { [weak self] open in
+                // A phone-only scan does not depend on the glasses – leave it running
+                if open == false, self?.liveScanSource == .rayBan { self?.stylistScanner.stop(.glassesFolded) }
+            }
             .store(in: &cancellables)
         rayBanManager.$donned
             .removeDuplicates()
-            .sink { [weak self] worn in if worn == false { self?.stylistScanner.stop(.glassesOff) } }
+            .sink { [weak self] worn in
+                if worn == false, self?.liveScanSource == .rayBan { self?.stylistScanner.stop(.glassesOff) }
+            }
             .store(in: &cancellables)
         // @Published delivers the new value before it is stored – pass it on instead of reading it back
         modeManager.$activeMode
@@ -2051,24 +2182,55 @@ final class SessionViewModel: ObservableObject {
             announce("The stylist needs your Claude API key. Add it in Settings under No PC.")
             return
         }
-        guard activeFrameSource == .rayBan, rayBanManager.isRegistered else {
-            announce("The stylist needs the Ray-Ban glasses connected.")
-            return
+        // Glasses path still needs the glasses registered; the iPhone camera
+        // scans on its own when no glasses are connected (phone-only mode).
+        if activeFrameSource == .rayBan {
+            guard rayBanManager.isRegistered else {
+                announce("The stylist needs the Ray-Ban glasses connected.")
+                return
+            }
         }
+        liveScanSource = activeFrameSource
         if !isStylistMode { modeManager.setActiveMode(VisionMode.stylist) }
-        notice = "Starting the glasses camera …"
+        notice = activeFrameSource == .rayBan ? "Starting the glasses camera …" : "Starting the iPhone camera …"
         goIdle()
         Task { [weak self] in
             guard let self else { return }
+            if self.activeFrameSource == .iPhone {
+                // Phone-only scan: iPhone camera + frame pump to the pause detector.
+                let started = await self.startPhoneCameraForScan()
+                self.notice = nil
+                guard started else {
+                    self.liveScanSource = nil
+                    self.announce("The iPhone camera did not start, so the stylist is off.")
+                    return
+                }
+                guard self.isStylistMode else {
+                    self.liveScanSource = nil
+                    return
+                }
+                self.stylistStore.startTrip()
+                self.priceStore.resetSessionCounts()
+                self.calendarProvider.resetSessionWarnings()
+                self.usageTracker.scanStarted()
+                self.startPhoneScanPump(detector: self.stylistScanner.detector)
+                self.stylistScanner.start()
+                self.transcript.append(TranscriptMessage(role: .system,
+                    text: "🛍 Stylist scan on – iPhone camera (\(self.stylistScanner.effectiveSpeed.shortLabel))"))
+                self.announce(self.stylistStore.settings.polite("At your service"), note: false)
+                return
+            }
             let lowPower = self.stylistStore.settings.scanSpeed == .onPause
             let started = await self.rayBanManager.beginScanning(detector: self.stylistScanner.detector, lowFrameRate: lowPower)
             self.notice = nil
             guard started else {
+                self.liveScanSource = nil
                 self.announce("The glasses camera did not start, so the stylist is off.")
                 return
             }
             guard self.isStylistMode, self.rayBanManager.scanning else {
                 self.rayBanManager.endScanning()
+                self.liveScanSource = nil
                 return
             }
             self.stylistStore.startTrip()
@@ -2083,19 +2245,26 @@ final class SessionViewModel: ObservableObject {
     }
 
     func stopStylistScan() {
+        stopPhoneScanPump()
         if stylistScanner.isScanning {
+            // onStop → stylistScanStopped clears liveScanSource + ends the glasses session
             stylistScanner.stop(.user)
         } else {
-            rayBanManager.endScanning() // still starting up
+            if liveScanSource == .rayBan { rayBanManager.endScanning() } // still starting up
+            liveScanSource = nil
         }
     }
 
     private func stylistScanStopped(_ reason: StylistScanner.StopReason) {
+        stopPhoneScanPump()
         usageTracker.scanStopped()
-        rayBanManager.endScanning()
+        // Only end the glasses session when the scan actually ran on the glasses
+        if liveScanSource == .rayBan { rayBanManager.endScanning() }
+        liveScanSource = nil
         transcript.append(TranscriptMessage(role: .system, text: "🛍 \(reason.note)"))
         guard !isProcessing else { return }
         announce(reason == .idleTimeout ? "Camera resting after a minute idle, sir." : "Stylist off.", note: false)
+        applyPendingFrameSource()
     }
 
     /// Unprompted remark from the scan: logs into UnifiedItemStore, respects priority queue & human chats.

@@ -488,6 +488,12 @@ struct ContentView: View {
                 Image(systemName: viewModel.activeFrameSource.icon)
                     .font(.footnote)
                     .foregroundStyle(Color.hudMuted)
+                if viewModel.isPhoneOnly {
+                    Text("Phone only")
+                        .font(.footnote.weight(.semibold))
+                        .foregroundStyle(Color.hudGold)
+                    Text("·").foregroundStyle(Color.hudMuted)
+                }
                 if viewModel.activeFrameSource == .rayBan {
                     BatteryBadge(rayBanManager: viewModel.rayBanManager)
                 }
@@ -501,7 +507,7 @@ struct ContentView: View {
             .padding(.vertical, 8)
             .hudPanel()
             .accessibilityElement(children: .combine)
-            .accessibilityLabel("\(routeAccessibility), \(viewModel.state.rawValue)")
+            .accessibilityLabel("\(routeAccessibility), \(viewModel.state.rawValue)\(viewModel.isPhoneOnly ? ", phone only" : "")")
 
             Spacer(minLength: 4)
 
