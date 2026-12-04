@@ -90,6 +90,9 @@ struct CameraCalibrationFlowView: View {
     }
 
     private func startCalibration() {
+        controller.onSample = { image, mode in
+            viewModel.recordCalibrationSample(image, mode: mode)
+        }
         controller.speakLine = { line in
             viewModel.speakCalibrationPrompt(line)
         }

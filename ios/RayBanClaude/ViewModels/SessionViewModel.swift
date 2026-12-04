@@ -1034,6 +1034,11 @@ final class SessionViewModel: ObservableObject {
         speak(text, audioPath: nil)
     }
 
+    func recordCalibrationSample(_ image: UIImage, mode: GazeTargetMode) {
+        guard let prepared = prepareAndRecordImage(image, mode: mode, modeLabel: "Calibration", fromGlasses: true) else { return }
+        transcript.append(TranscriptMessage(role: .system, text: mode == .rack ? "Rack calibration sample" : "Close-up calibration sample", captureId: prepared.captureId))
+    }
+
     /// Saves completed calibration and logs the reference shot into chat (Prompt 12 Section 4 & 6).
     func completeCameraCalibration(_ updated: CameraCalibration, referenceFrame: UIImage?) {
         calibrationStore.calibration = updated
@@ -2869,14 +2874,18 @@ final class SessionViewModel: ObservableObject {
     /// Catalogs an image into My Closet using one small Haiku call (thinking off).
     func addClosetItemFromCamera() async -> String {
         guard let prepared = await capturePreparedPhoto(mode: .closeUp, modeLabel: "Closet", preferHighRes: true) else { return notice ?? "Camera unavailable" }
-        let result = await addClosetItem(from: prepared.image)
+        let result = await addClosetItem(from: prepared.image, alreadyPrepared: true)
         transcript.append(TranscriptMessage(role: .system, text: result, captureId: prepared.captureId))
         return result
     }
 
-    func addClosetItem(from image: UIImage) async -> String {
+    func addClosetItem(from image: UIImage, alreadyPrepared: Bool = false) async -> String {
         guard config.hasDirectKey else {
             return "Add your Claude API key in Settings → No PC first."
+        }
+        let image = PrivacyImageProcessor.sanitizeForStorage(ImageTools.normalizedUp(image), requireBlur: true)
+        if !alreadyPrepared, let prepared = prepareAndRecordImage(image, mode: .closeUp, modeLabel: "Closet", fromGlasses: false) {
+            transcript.append(TranscriptMessage(role: .system, text: "Closet photo", captureId: prepared.captureId))
         }
         do {
             let (tagged, usage) = try await closetTagger.tag(image: image, apiKey: config.anthropicAPIKey)
@@ -2906,7 +2915,7 @@ final class SessionViewModel: ObservableObject {
             announce("I couldn't capture a clear photo to add to your closet, sir.")
             return
         }
-        let message = await addClosetItem(from: prepared.image)
+        let message = await addClosetItem(from: prepared.image, alreadyPrepared: true)
         if let lastIdx = transcript.indices.last {
             transcript[lastIdx].captureId = prepared.captureId
         }

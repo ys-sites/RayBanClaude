@@ -60,6 +60,7 @@ final class CameraCalibrationController: ObservableObject {
 
     var speakLine: ((String) -> Void)?
     var onFinished: ((CameraCalibration, UIImage?) -> Void)?
+    var onSample: ((UIImage, GazeTargetMode) -> Void)?
 
     /// Generates a crisp high-contrast QR code UIImage using `CIQRCodeGenerator`.
     static func generateQRImage(size: CGFloat = 280) -> UIImage? {
@@ -97,7 +98,7 @@ final class CameraCalibrationController: ObservableObject {
                 return
             }
 
-            // Single fast eye-level calibration step (no separate close-up step needed — wide eye-level view applies cleanly)
+            // Gather each distance independently before committing either value.
             self.stepStartedAt = Date()
             self.phase = .rackDistance(samplesCollected: 0, needed: self.requiredSamples)
             self.speakLine?("Hold your phone at arm's length, at eye level, and look straight at the centre of the code, sir.")
@@ -123,7 +124,6 @@ final class CameraCalibrationController: ObservableObject {
 
             var updated = existing
             updated.rackGaze = rackMedian.gaze
-            // Align close-up gaze directly to the calibrated eye-level gaze (no zoomed-in close-up step needed)
             updated.closeUpGaze = CameraCalibration.medianCalibration(from: self.closeUpSamples)?.gaze ?? existing.closeUpGaze
             // Cap measured fixed camera roll offset to sensible physical range
             updated.rollOffsetDegrees = min(max(rackMedian.rollDegrees, -15.0), 15.0)
@@ -183,6 +183,7 @@ final class CameraCalibrationController: ObservableObject {
                     lastSampleAt = Date()
                     lastDetectedPoint = det.center
                     lastCapturedFrame = upright
+                    onSample?(upright, isRack ? .rack : .closeUp)
                     if isRack {
                         rackSamples.append(det)
                         phase = .rackDistance(samplesCollected: rackSamples.count, needed: requiredSamples)
