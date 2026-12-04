@@ -3,6 +3,11 @@ import UIKit
 @testable import RayBanClaude
 
 final class CameraCalibrationTests: XCTestCase {
+    func testAutomaticSourceFollowsConnectionChanges() {
+        XCTAssertEqual(FrameSourceType.preferred(glassesConnected: false), .iPhone)
+        XCTAssertEqual(FrameSourceType.preferred(glassesConnected: true), .rayBan)
+        XCTAssertEqual(FrameSourceType.preferred(glassesConnected: false), .iPhone)
+    }
     func testWindowSlidesAtAllEdgesAndCorners() {
         for x: CGFloat in [0, 0.5, 1] {
             for y: CGFloat in [0, 0.5, 1] {

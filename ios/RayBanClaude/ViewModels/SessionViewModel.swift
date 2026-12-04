@@ -517,6 +517,11 @@ final class SessionViewModel: ObservableObject {
 
     /// Back to the resting state – with wake word, waits briefly then auto-disables glasses audio after 30 s idle.
     func goIdle() {
+        if typedConversation {
+            speechManager.stopListening()
+            state = restingState
+            return
+        }
         guard !speechManager.isSpeaking else { return }
         let scanningNow = stylistScanner.isScanning || thriftScanner.isScanning
         if isInBackground && !config.listenWhenLocked && !scanningNow {
@@ -683,7 +688,7 @@ final class SessionViewModel: ObservableObject {
     // MARK: - Frame source
 
     func refreshCameraSource() {
-        let selected: FrameSourceType = rayBanManager.glassesConnected ? .rayBan : .iPhone
+        let selected = FrameSourceType.preferred(glassesConnected: rayBanManager.glassesConnected)
         if activeFrameSource != selected { activeFrameSource = selected }
     }
 
@@ -750,6 +755,7 @@ final class SessionViewModel: ObservableObject {
     }
 
     func startListening(noSpeechTimeout: TimeInterval? = nil) {
+        typedConversation = false
         do {
             try speechManager.startListening(mode: .command, noSpeechTimeout: noSpeechTimeout)
             state = .listening
@@ -795,7 +801,11 @@ final class SessionViewModel: ObservableObject {
 
     // MARK: - Sending
 
-    func sendText(_ text: String) async {
+    private var typedConversation = false
+
+    func sendText(_ text: String, typed: Bool = false) async {
+        typedConversation = typed
+        if typed { speechManager.stopSpeaking(); speechManager.stopListening() }
         let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty else { return }
         await handleUserSpeech(trimmed)
@@ -1073,6 +1083,7 @@ final class SessionViewModel: ObservableObject {
             case .failure(let failure):
                 notice = failure.message
                 transcript.append(TranscriptMessage(role: .system, text: failure.message))
+                if !typedConversation { speak(failure.message, audioPath: nil) }
                 return nil
             }
         }
@@ -1270,6 +1281,10 @@ final class SessionViewModel: ObservableObject {
     }
 
     private func speak(_ text: String, audioPath: String?, audioData: Data? = nil) {
+        if typedConversation {
+            state = restingState
+            return
+        }
         if !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
             lastSpokenText = text
         }

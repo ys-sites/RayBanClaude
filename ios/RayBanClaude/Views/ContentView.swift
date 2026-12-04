@@ -694,7 +694,7 @@ struct ContentView: View {
         inputFocused = false
         guard !text.isEmpty else { return }
         haptic(.light)
-        Task { await viewModel.sendText(text) }
+        Task { await viewModel.sendText(text, typed: true) }
     }
 
     private var bottomControls: some View {

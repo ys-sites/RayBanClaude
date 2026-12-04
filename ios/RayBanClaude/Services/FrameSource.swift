@@ -2,6 +2,9 @@ import Foundation
 import Combine
 
 enum FrameSourceType: String, CaseIterable, Identifiable {
+    static func preferred(glassesConnected: Bool) -> FrameSourceType {
+        glassesConnected ? .rayBan : .iPhone
+    }
     case iPhone = "iPhone camera"
     case rayBan = "Ray-Ban Meta"
 
