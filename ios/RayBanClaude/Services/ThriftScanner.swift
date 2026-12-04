@@ -594,7 +594,8 @@ final class ThriftScanner: ObservableObject {
                 self.onClaudeUsage?(firstUsage)
 
                 // Fall back to full frame ONLY if the center crop found nothing
-                if self.isScanning, (result == nil || (result?.hit == false && result?.item.isEmpty == true)) {
+                let cropEmpty = result.map { !$0.hit && $0.item.isEmpty } ?? true
+                if self.isScanning, cropEmpty {
                     if let (fullResult, fullUsage) = try? await self.client.scan(image: image, systemPrompt: prompt,
                                                                                  apiKey: key, cropCenter: false) {
                         self.usage.add(fullUsage)
@@ -619,7 +620,7 @@ final class ThriftScanner: ObservableObject {
                 self.busy = false
                 guard self.isScanning else { return }
                 if let result {
-                    await self.evaluate(result, photo: image, detectedSize: ocrTag.size ?? "",
+                    await self.evaluate(result, photo: image, detectedSize: ocrTag.detectedSize ?? "",
                                         settings: current, marketplace: market)
                 }
                 self.checkCostLimit()

@@ -1354,7 +1354,7 @@ final class StylistScanner: ObservableObject {
         if let est = entry.item.resaleEstimate, est < minResale, entry.likedMatch == nil { return }
 
         let market = marketplace()
-        let detectedSize = entry.tagInsights?.size ?? ""
+        let detectedSize = entry.tagInsights?.detectedSize ?? ""
         // Prefer SoldFetch / eBay APIs first (cached 7 days per brand+item+size); fall back to web search only if they return nothing
         if hasRealPriceSources(), let lookup = lookupPrice {
             entry.searchState = .running
