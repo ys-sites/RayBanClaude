@@ -65,7 +65,6 @@ final class ChatCaptureStore: ObservableObject {
     /// Saves a face-blurred full frame + exact sent crop and returns the capture record.
     /// Never stores un-blurred images: runs `PrivacyImageProcessor.sanitizeForStorage` first.
     /// When `sentJPEG` is provided, the crop file is that exact API payload, not a re-encode.
-    @discardableResult
     /// Records a captured pair into chat history. `sourceLabel` is required – a missing
     /// label must never be silently claimed to be the glasses (see TranscriptView fallbacks).
     /// Returns nil when privacy processing fails, so the caller stores nothing unsafe.
