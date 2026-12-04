@@ -93,7 +93,7 @@ final class POVRecordingTests: XCTestCase {
         let decoded = try JSONDecoder().decode(POVRecording.self, from: data)
         XCTAssertEqual(decoded, recording)
         XCTAssertEqual(decoded.durationLabel, "01:23")
-        XCTAssertEqual(decoded.fileSizeLabel, "12.3 MB")
+        XCTAssertEqual(decoded.sizeLabel, "12.3 MB")
     }
 
     func testDurationFormatting() {
@@ -138,7 +138,8 @@ final class POVRecordingTests: XCTestCase {
 
     func testStopWhenIdleReturnsNil() async {
         let recorder = POVRecordingManager()
-        XCTAssertNil(await recorder.stop())
+        let result = await recorder.stop()
+        XCTAssertNil(result)
         XCTAssertEqual(recorder.state, .idle)
     }
 
