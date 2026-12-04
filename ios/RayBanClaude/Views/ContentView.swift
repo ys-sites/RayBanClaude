@@ -8,6 +8,7 @@ struct ContentView: View {
     @State private var showTripJournal = false
     @State private var selectedFindItem: UnifiedItem?
     @State private var textInput = ""
+    @FocusState private var inputFocused: Bool
     @State private var hasRequestedPermissions = false
     @State private var showQuickActions = false
 
@@ -32,6 +33,9 @@ struct ContentView: View {
                         .toolbar { ToolbarItem(placement: .topBarLeading) { Button("Done") { selectedFindItem = nil } } }
                 }
             }
+            .fullScreenCover(isPresented: $viewModel.showCalibrationSheet) {
+                CameraCalibrationFlowView(viewModel: viewModel)
+            }
             .alert("Pair with PC?", isPresented: pairingBinding) {
                 Button("Pair") { viewModel.confirmPairing() }
                 Button("Cancel", role: .cancel) { viewModel.pendingPairing = nil }
@@ -47,6 +51,15 @@ struct ContentView: View {
             }
             .onChange(of: viewModel.config.keepScreenOn) { _, on in UIApplication.shared.isIdleTimerDisabled = on }
             .onChange(of: scenePhase) { _, phase in viewModel.scenePhaseChanged(phase) }
+            .onChange(of: viewModel.state) { _, newState in
+                if newState == .listening { inputFocused = false }
+            }
+            .onChange(of: viewModel.stylistScanner.isScanning) { _, scanning in
+                if scanning { inputFocused = false }
+            }
+            .onChange(of: viewModel.thriftScanner.isScanning) { _, scanning in
+                if scanning { inputFocused = false }
+            }
             .onDisappear { UIApplication.shared.isIdleTimerDisabled = false }
             .task { await requestPermissionsAndConnect() }
     }
@@ -55,19 +68,39 @@ struct ContentView: View {
 
     private var layeredContent: some View {
         ZStack {
-            cameraLayer.ignoresSafeArea()
+            cameraLayer
+                .ignoresSafeArea()
+                .contentShape(Rectangle())
+                .onTapGesture { inputFocused = false }
             gradients
             mainColumn
         }
         .animation(.easeInOut(duration: 0.25), value: viewModel.transcript.count)
         .animation(.easeInOut(duration: 0.2), value: viewModel.state)
+        .animation(.easeInOut(duration: 0.2), value: inputFocused)
         .animation(.easeInOut(duration: 0.2), value: viewModel.errorMessage)
         .animation(.easeInOut(duration: 0.2), value: viewModel.pendingPermission)
+        .toolbar {
+            ToolbarItemGroup(placement: .keyboard) {
+                Spacer()
+                Button {
+                    inputFocused = false
+                } label: {
+                    HStack(spacing: 4) {
+                        Text("Done")
+                            .font(.hudMono(12, weight: .semibold))
+                        Image(systemName: "chevron.down")
+                            .font(.system(size: 11, weight: .semibold))
+                    }
+                    .foregroundStyle(Color.hudGold)
+                }
+            }
+        }
     }
 
     private var gradients: some View {
-        // Calm warm scrim over live camera preview only – zero neon gradients
-        Color.hudBackground.opacity(0.42)
+        // Solid backdrop when typing so nothing bleeds through behind chat/controls
+        Color.hudBackground.opacity(inputFocused ? 0.94 : 0.42)
             .ignoresSafeArea()
             .allowsHitTesting(false)
     }
@@ -75,10 +108,17 @@ struct ContentView: View {
     private var mainColumn: some View {
         VStack(spacing: 0) {
             headerSection
-            Spacer(minLength: 8)
+            Spacer(minLength: 6)
+                .contentShape(Rectangle())
+                .onTapGesture { inputFocused = false }
             cardsSection
-            textInputBar.padding(.horizontal, 16).padding(.top, 10)
-            bottomControls.padding(.vertical, 10)
+            textInputBar
+                .padding(.horizontal, 16)
+                .padding(.top, 8)
+                .padding(.bottom, inputFocused ? 8 : 0)
+            if !inputFocused {
+                bottomControls.padding(.vertical, 10)
+            }
         }
     }
 
@@ -220,10 +260,19 @@ struct ContentView: View {
             if !viewModel.lastSpokenText.isEmpty || viewModel.transcript.contains(where: { $0.role == .user }) {
                 jarvisLastLineCard.padding(.horizontal, 16)
             }
-            if !viewModel.transcript.isEmpty {
-                TranscriptView(messages: viewModel.transcript, fileRequest: viewModel.bridge.fileRequest)
-                    .frame(maxHeight: 200)
-                    .padding(.horizontal, 12)
+            if !viewModel.transcript.isEmpty || !viewModel.chatCaptureStore.recentScans.isEmpty {
+                TranscriptView(
+                    messages: viewModel.transcript,
+                    fileRequest: viewModel.bridge.fileRequest,
+                    captureStore: viewModel.chatCaptureStore,
+                    onRecalibrate: {
+                        inputFocused = false
+                        viewModel.showCalibrationSheet = true
+                    },
+                    onTapOutside: { inputFocused = false }
+                )
+                .frame(maxHeight: inputFocused ? 340 : 230)
+                .padding(.horizontal, 12)
             }
             if !viewModel.currentTranscription.isEmpty {
                 liveTranscriptionBanner.padding(.horizontal, 16)
@@ -340,7 +389,8 @@ struct ContentView: View {
             RayBanLayer(
                 rayBanManager: viewModel.rayBanManager,
                 status: viewModel.frameSourceStatus,
-                isConnected: viewModel.canTalk
+                isConnected: viewModel.canTalk,
+                hideOrbAndHint: inputFocused
             )
         }
     }
@@ -603,15 +653,23 @@ struct ContentView: View {
             Text("›")
                 .font(.hudMono(17, weight: .bold))
                 .foregroundStyle(Color.hudCyan)
-                .hudGlow(radius: 4)
                 .accessibilityHidden(true)
             TextField("Message", text: $textInput,
-                      prompt: Text("Message …").foregroundStyle(Color.hudMuted), axis: .vertical)
-                .lineLimit(1...4)
+                      prompt: Text("Message …").foregroundStyle(Color.hudMuted))
+                .focused($inputFocused)
+                .submitLabel(.send)
                 .textFieldStyle(.plain)
                 .foregroundStyle(Color.hudInk)
                 .tint(.hudCyan)
-                .onSubmit(sendTextInput)
+                .onSubmit {
+                    sendTextInput()
+                }
+                .onChange(of: textInput) { _, value in
+                    if value.hasSuffix("\n") {
+                        textInput = value.trimmingCharacters(in: .newlines)
+                        sendTextInput()
+                    }
+                }
             if !textInput.isEmpty {
                 Button(action: sendTextInput) {
                     Image(systemName: "arrow.up")
@@ -619,19 +677,22 @@ struct ContentView: View {
                         .foregroundStyle(Color.hudBackground)
                         .frame(width: 30, height: 30)
                         .background(Color.hudCyan, in: RoundedRectangle(cornerRadius: HUDMetrics.radius))
-                        .hudGlow()
                 }
                 .accessibilityLabel("Send")
             }
         }
         .padding(.horizontal, 12)
         .padding(.vertical, 10)
-        .hudPanel(border: .hudLineStrong)
+        .background(Color.hudSurface, in: RoundedRectangle(cornerRadius: HUDMetrics.radius, style: .continuous))
+        .overlay(RoundedRectangle(cornerRadius: HUDMetrics.radius, style: .continuous)
+            .strokeBorder(Color.hudLineStrong, lineWidth: HUDMetrics.hairline))
     }
 
     private func sendTextInput() {
-        let text = textInput
+        let text = textInput.trimmingCharacters(in: .whitespacesAndNewlines)
         textInput = ""
+        inputFocused = false
+        guard !text.isEmpty else { return }
         haptic(.light)
         Task { await viewModel.sendText(text) }
     }
@@ -655,7 +716,7 @@ struct ContentView: View {
 
             Button {
                 haptic(.light)
-                viewModel.activeFrameSource = viewModel.activeFrameSource == .iPhone ? .rayBan : .iPhone
+                viewModel.refreshCameraSource()
             } label: {
                 VStack(spacing: 4) {
                     Image(systemName: viewModel.activeFrameSource.icon)
@@ -671,13 +732,16 @@ struct ContentView: View {
         }
         .padding(.horizontal, 20)
         .padding(.vertical, 14)
-        .hudPanel()
+        .background(Color.hudSurface, in: RoundedRectangle(cornerRadius: HUDMetrics.radius, style: .continuous))
+        .overlay(RoundedRectangle(cornerRadius: HUDMetrics.radius, style: .continuous)
+            .strokeBorder(Color.hudLine, lineWidth: HUDMetrics.hairline))
         .padding(.horizontal, 16)
     }
 
     /// Clean circular mic button (flat surface, antique brass primary accent, pulse ONLY while listening)
     private var micButton: some View {
         Button {
+            inputFocused = false
             haptic(viewModel.state == .speaking ? .rigid : .medium)
             if viewModel.state == .speaking {
                 viewModel.interruptSpeaking()
@@ -929,25 +993,27 @@ struct RayBanLayer: View {
     @ObservedObject var rayBanManager: RayBanManager
     let status: FrameSourceStatus
     let isConnected: Bool
+    var hideOrbAndHint: Bool = false
 
     var body: some View {
         ZStack {
             RayBanVideoView(rayBanManager: rayBanManager)
             if rayBanManager.latestImage == nil {
                 HUDBackdrop()
-                VStack(spacing: 18) {
-                    lens
-                    if status == .standby && isConnected {
-                        HUDLabel("Camera off")
-                        Text("The glasses only take a photo on demand – when you show or ask something (\"What is that?\").")
-                            .font(.subheadline)
-                            .foregroundStyle(Color.hudMuted)
-                            .multilineTextAlignment(.center)
-                    } else if status.isConnected {
-                        ProgressView().tint(.hudCyan)
-                        HUDLabel("Receiving image from the glasses …")
-                    } else {
-                        Text(isConnected ? status.label : "Connect to the PC first")
+                if !hideOrbAndHint {
+                    VStack(spacing: 18) {
+                        lens
+                        if status == .standby && isConnected {
+                            HUDLabel("Camera off")
+                            Text("The glasses only take a photo on demand – when you show or ask something (\"What is that?\").")
+                                .font(.subheadline)
+                                .foregroundStyle(Color.hudMuted)
+                                .multilineTextAlignment(.center)
+                        } else if status.isConnected {
+                            ProgressView().tint(.hudCyan)
+                            HUDLabel("Receiving image from the glasses …")
+                        } else {
+                            Text(isConnected ? status.label : "Connect to the PC first")
                             .font(.hudMono(13))
                             .foregroundStyle(Color.hudMuted)
                             .multilineTextAlignment(.center)

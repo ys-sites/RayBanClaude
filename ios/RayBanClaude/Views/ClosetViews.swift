@@ -89,6 +89,7 @@ struct ClosetListView: View {
             }
         }
         .listStyle(.insetGrouped)
+        .hudKeyboardDismissible()
         .navigationTitle("My Closet (\(store.items.count))")
         .hudList()
         .onChange(of: pickerItem) { _, selected in
@@ -129,13 +130,7 @@ struct ClosetListView: View {
     private func addFromGlasses() async {
         isTagging = true
         statusMessage = nil
-        if let image = viewModel.rayBanManager.latestImage {
-            statusMessage = await viewModel.addClosetItem(from: image)
-        } else if let data = await viewModel.rayBanManager.capturePhoto(), let image = UIImage(data: data) {
-            statusMessage = await viewModel.addClosetItem(from: image)
-        } else {
-            statusMessage = "Glasses camera wasn't ready — try iPhone camera or Photos."
-        }
+        statusMessage = await viewModel.addClosetItemFromCamera()
         isTagging = false
     }
 }
@@ -278,6 +273,7 @@ struct RiskyBrandsView: View {
             }
         }
         .listStyle(.insetGrouped)
+        .hudKeyboardDismissible()
         .navigationTitle("Fake-check brands")
         .hudList()
     }

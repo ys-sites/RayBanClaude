@@ -1,3 +1,9 @@
+# v2.13.0
+
+Camera calibration: gaze-centred crops, horizon levelling, calibration flow, What Jarvis sees preview, taken images shown in chat, keyboard dismiss fix, automatic glasses-first capture with iPhone when disconnected.
+
+Camera selection follows the live DAT device link for typed and spoken requests. Connected glasses retry once with a session rebuild and report errors in chat. Settings → Camera → Camera Diagnostics provides a test photo, timing, configurable orientation and IMU axes, and exportable hardware metadata logs. IMU roll mapping starts Unverified and skips levelling until configured from hardware measurements.
+
 <p align="center">
   <img src="ios/RayBanClaude/Assets.xcassets/AppIcon.appiconset/AppIcon.png" width="112" alt="">
 </p>

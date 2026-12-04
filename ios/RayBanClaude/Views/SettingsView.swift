@@ -53,6 +53,7 @@ struct SettingsView: View {
             .listStyle(.insetGrouped)
             .navigationTitle("Settings")
             .hudList()
+            .hudKeyboardDismissible()
             .sheet(isPresented: $showRayBanInstructions) { RayBanInstructionsView() }
             .sheet(isPresented: $showAddCustomMode) { AddCustomModeView(modeManager: modeManager) }
             .onAppear {
@@ -128,6 +129,11 @@ struct SettingsView: View {
                     dataNotice = "Backup ready at \(url.lastPathComponent)"
                 }
             }
+            Button("Clear chat images (\(viewModel.chatCaptureStore.items.count))", role: .destructive) {
+                viewModel.chatCaptureStore.clearAll()
+                dataNotice = "Chat images cleared"
+            }
+            .disabled(viewModel.chatCaptureStore.items.isEmpty)
             if let dataNotice {
                 Text(dataNotice).font(.caption).foregroundStyle(Color.hudMuted)
             }
@@ -338,12 +344,23 @@ struct SettingsView: View {
 
     private var cameraSection: some View {
         Section {
-            Picker("Camera", selection: $viewModel.activeFrameSource) {
-                ForEach(FrameSourceType.allCases) { Label($0.rawValue, systemImage: $0.icon).tag($0) }
-            }
-            .pickerStyle(.segmented)
+            LabeledContent("Camera", value: "Automatic · " + viewModel.activeFrameSource.shortLabel)
+            NavigationLink("Camera Diagnostics") { CameraDiagnosticsView(viewModel: viewModel) }
 
             LabeledContent("Status", value: viewModel.frameSourceStatus.label)
+
+            NavigationLink {
+                CameraCalibrationSettingsView(
+                    viewModel: viewModel,
+                    store: viewModel.calibrationStore,
+                    rayBanManager: rayBanManager
+                )
+            } label: {
+                LabeledContent(
+                    "Calibrate eye level",
+                    value: viewModel.calibrationStore.calibration.calibratedAt != nil ? "Calibrated ✓" : "Default"
+                )
+            }
 
             VStack(alignment: .leading) {
                 LabeledContent("Send image to Claude every", value: String(format: "%.1f s", viewModel.config.videoFrameInterval))

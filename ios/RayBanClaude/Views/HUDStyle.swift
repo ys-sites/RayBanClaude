@@ -233,3 +233,30 @@ enum HUDAppearance {
         ]
     }
 }
+
+
+// MARK: - Shared Keyboard Dismissal Helpers (Prompt 12 Section 9)
+
+extension View {
+    /// Adds a tailored "Done ⌄" button above the iOS keyboard and interactive swipe-down dismissal.
+    func hudKeyboardDismissible() -> some View {
+        self
+            .scrollDismissesKeyboard(.interactively)
+            .toolbar {
+                ToolbarItemGroup(placement: .keyboard) {
+                    Spacer()
+                    Button {
+                        UIApplication.shared.sendAction(#selector(UIResponder.resignFirstResponder), to: nil, from: nil, for: nil)
+                    } label: {
+                        HStack(spacing: 4) {
+                            Text("Done")
+                                .font(.hudMono(12, weight: .semibold))
+                            Image(systemName: "chevron.down")
+                                .font(.system(size: 11, weight: .semibold))
+                        }
+                        .foregroundStyle(Color.hudGold)
+                    }
+                }
+            }
+    }
+}

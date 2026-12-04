@@ -347,7 +347,7 @@ final class SpeechManager: NSObject, ObservableObject {
         }
     }
 
-    /// Release the microphone completely (no wake word, app disconnected) – the orange dot disappears too
+    /// Release the microphone and deactivate the Bluetooth HFP audio session so iOS drops the active audio indicator
     func releaseMicrophone() {
         stopListening()
         if audioEngine.isRunning { audioEngine.stop() }
@@ -355,6 +355,7 @@ final class SpeechManager: NSObject, ObservableObject {
             audioEngine.inputNode.removeTap(onBus: 0)
             tapInstalled = false
         }
+        AudioSessionManager.shared.deactivate()
     }
 
     /// Route or format changed – set up recording again and continue where we left off

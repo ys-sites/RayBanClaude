@@ -98,6 +98,12 @@ final class SessionViewModel: ObservableObject {
     let tripStore = TripStore()
     /// Offline / weak-signal basement scan queue (NWPathMonitor)
     let offlineQueue = OfflineScanQueue()
+    /// Eye-level camera calibration store (Prompt 12)
+    let calibrationStore = CameraCalibrationStore()
+    /// On-device face-blurred chat image cache (last 50 captures + recent 3 live scan views)
+    let chatCaptureStore = ChatCaptureStore()
+    /// Triggered by voice ("Hey Jarvis, calibrate") or viewer ("Wrong spot? Recalibrate")
+    @Published var showCalibrationSheet = false
     /// Priority remark queue: 1 grab-it > 2 walked-past > 3 vibe > 4 info
     private var remarkQueue = RemarkPriorityQueue()
     /// Resolves "the other one", "further left", "the green one" against the last scan list
@@ -169,6 +175,12 @@ final class SessionViewModel: ObservableObject {
     /// After a reply, wait this long for a follow-up (8 s normally, 15 s during an active store trip)
     private let followUpTimeout: TimeInterval = 8
     private let tripFollowUpTimeout: TimeInterval = 15
+    /// Auto-disable glasses mic & HFP audio after 30 s with no conversation (never stays always-on)
+    private let conversationIdleTimeout: TimeInterval = 30
+    private var audioSleepTask: Task<Void, Never>?
+    private var isInBackground = false
+    /// True after Jarvis asks "Anything else, sir?" so saying "no" / "that's all" immediately disables audio
+    private var awaitingDismissFollowUp = false
     /// After the double tap, wait this long for the question (as after "Hey Claude")
     private let gestureListenTimeout: TimeInterval = 7
     /// Glasses errors this soon after an audio switch count as caused by the experimental voice quality
@@ -197,7 +209,7 @@ final class SessionViewModel: ObservableObject {
         } else {
             rayBanManager.startMonitoringRegistration()
             // The glasses take priority: if paired, they are the camera (iPhone only as a fallback)
-            if rayBanManager.isRegistered { activeFrameSource = .rayBan }
+            refreshCameraSource()
         }
     }
 
@@ -285,12 +297,16 @@ final class SessionViewModel: ObservableObject {
             .sink { [weak self] remote in self?.viaTailscale = remote }
             .store(in: &cancellables)
 
+        rayBanManager.$hasActiveDevice.removeDuplicates().sink { [weak self] connected in
+            DispatchQueue.main.async { self?.activeFrameSource = connected ? .rayBan : .iPhone }
+        }.store(in: &cancellables)
+
         // Glasses paired later → use the glasses from now on
         rayBanManager.$isRegistered
             .removeDuplicates()
             .dropFirst()
             .filter { $0 }
-            .sink { [weak self] _ in self?.activeFrameSource = .rayBan }
+            .sink { [weak self] _ in self?.refreshCameraSource() }
             .store(in: &cancellables)
 
         rayBanManager.$connectionStatus
@@ -422,8 +438,8 @@ final class SessionViewModel: ObservableObject {
             guard let self, self.state == .speaking else { return }
             let afterFind = self.announcedScanHit
             self.announcedScanHit = false
-            // Style profile setup or guided fake-check: wait for the next spoken cue without wake word
-            if (self.interviewStep != nil || self.authStep != nil) && self.canTalk && !self.restAfterSpeech {
+            // Style profile setup, fake-check, or condition inspection: wait for the next spoken cue without wake word
+            if (self.interviewStep != nil || self.authStep != nil || self.conditionStepIndex != nil) && self.canTalk && !self.restAfterSpeech {
                 self.startListening(noSpeechTimeout: self.interviewAnswerTimeout)
                 return
             }
@@ -436,7 +452,7 @@ final class SessionViewModel: ObservableObject {
             if self.config.autoListen && self.canTalk {
                 // Follow-up window: 15 s during a store trip, 8 s normally (no wake word needed)
                 let window = self.tripStore.activeTrip != nil ? self.tripFollowUpTimeout : self.followUpTimeout
-                let timeout = self.config.wakeWordEnabled || afterFind ? window : nil
+                let timeout = self.config.wakeWordEnabled || afterFind || self.awaitingDismissFollowUp ? window : nil
                 if AudioSessionManager.shared.needsSettleDelay {
                     // Experimental voice quality just switched back to the glasses mic – give the route a moment
                     DispatchQueue.main.asyncAfter(deadline: .now() + 0.8) { [weak self] in
@@ -450,13 +466,18 @@ final class SessionViewModel: ObservableObject {
                 self.goIdle()
             }
         }
-        // Listening ended without a command (silence, error) → back to standby
+        // Listening ended without a command (silence, error) → back to standby (and sleep audio after 30 s)
         speechManager.onListeningStopped = { [weak self] _ in
             guard let self, self.state == .listening else { return }
+            self.awaitingDismissFollowUp = false
             if self.interviewStep != nil { self.pauseInterview() }
             if self.authStep != nil {
                 self.authStep = nil
                 self.transcript.append(TranscriptMessage(role: .system, text: "🔍 Fake check cancelled (no response)"))
+            }
+            if self.conditionStepIndex != nil {
+                self.finishConditionInspection()
+                return
             }
             self.goIdle()
         }
@@ -494,34 +515,89 @@ final class SessionViewModel: ObservableObject {
         return config.wakeWordEnabled ? .standby : .idle
     }
 
-    /// Back to the resting state – with the wake word, the app listens for "Hey Claude" again.
+    /// Back to the resting state – with wake word, waits briefly then auto-disables glasses audio after 30 s idle.
     func goIdle() {
         guard !speechManager.isSpeaking else { return }
+        let scanningNow = stylistScanner.isScanning || thriftScanner.isScanning
+        if isInBackground && !config.listenWhenLocked && !scanningNow {
+            sleepGlassesAudio()
+            return
+        }
         if canTalk && config.wakeWordEnabled {
             speechManager.enterStandby()
+            scheduleAudioAutoDisable()
         } else {
-            speechManager.releaseMicrophone() // without the wake word nobody needs the microphone
+            audioSleepTask?.cancel()
+            audioSleepTask = nil
+            speechManager.releaseMicrophone() // releases mic & deactivates Bluetooth HFP audio
         }
         state = isProcessing ? .thinking : restingState
     }
 
+    /// Disables the glasses microphone, Bluetooth HFP audio session, and resting camera so audio is never stuck on.
+    func sleepGlassesAudio() {
+        audioSleepTask?.cancel()
+        audioSleepTask = nil
+        awaitingDismissFollowUp = false
+        guard !speechManager.isSpeaking, !isProcessing else { return }
+        speechManager.releaseMicrophone()
+        if !stylistScanner.isScanning && !thriftScanner.isScanning {
+            rayBanManager.releaseCamera()
+        }
+        if canTalk { state = .idle }
+    }
+
+    /// Arms a 30-second inactivity timer: if no conversation happens within 30 s (and no live scan is running),
+    /// glasses audio and mic turn off automatically until needed again.
+    private func scheduleAudioAutoDisable() {
+        audioSleepTask?.cancel()
+        audioSleepTask = nil
+        guard !stylistScanner.isScanning, !thriftScanner.isScanning else { return }
+        let delay = UInt64(conversationIdleTimeout * 1_000_000_000)
+        audioSleepTask = Task { [weak self] in
+            try? await Task.sleep(nanoseconds: delay)
+            guard !Task.isCancelled, let self else { return }
+            guard !self.speechManager.isSpeaking,
+                  self.speechManager.listenMode != .command,
+                  !self.isProcessing,
+                  !self.stylistScanner.isScanning,
+                  !self.thriftScanner.isScanning else { return }
+            self.sleepGlassesAudio()
+        }
+    }
+
+    /// True when the user declines further help ("no", "no thanks", "that's all", "dismiss", "sleep").
+    private static func isConversationDismiss(_ text: String) -> Bool {
+        let low = text.lowercased()
+            .trimmingCharacters(in: CharacterSet.whitespacesAndNewlines.union(.punctuationCharacters))
+        let dismisses: Set<String> = [
+            "no", "nope", "no thanks", "no thank you", "nothing", "nothing else",
+            "that's all", "thats all", "that is all", "that's it", "thats it",
+            "i'm good", "im good", "all good", "dismiss", "stand down", "go to sleep",
+            "sleep", "never mind", "nevermind", "you can stop", "disable audio",
+        ]
+        return dismisses.contains(low)
+    }
+
     // MARK: - Foreground / Background
 
-    /// Locked or in your pocket: with pocket mode the app keeps listening through the glasses
-    /// (background audio), otherwise it releases the microphone. Back in the foreground it resumes.
+    /// When leaving the app: immediately release glasses audio/mic if idle (or after 30 s of no conversation),
+    /// so iOS does not keep Bluetooth audio stuck on in the background.
     func scenePhaseChanged(_ phase: ScenePhase) {
         rayBanManager.isForeground = (phase == .active)
+        isInBackground = (phase == .background)
         switch phase {
         case .background:
-            if !config.listenWhenLocked {
-                speechManager.releaseMicrophone()
-                // End the glasses session cleanly before the app is suspended – otherwise the glasses can get stuck
-                rayBanManager.releaseCamera()
-                if state == .standby || state == .listening { state = .idle }
+            let busyWithLiveWork = stylistScanner.isScanning || thriftScanner.isScanning
+                || speechManager.isSpeaking || isProcessing
+            if !config.listenWhenLocked && !busyWithLiveWork {
+                sleepGlassesAudio()
+            } else if !busyWithLiveWork {
+                // Even with pocket mode on, auto-disable glasses audio after 30 s of no conversation
+                scheduleAudioAutoDisable()
             }
         case .active:
             Task { await phoneActions.refreshTimers() }
-            // If the glasses were released before suspending, the gestures come back now
             if activeFrameSource == .rayBan, canTalk { rayBanManager.restoreGestureSession() }
             if !speechManager.isSpeaking, !speechManager.isListening, state != .disconnected { goIdle() }
         default:
@@ -605,6 +681,11 @@ final class SessionViewModel: ObservableObject {
     }
 
     // MARK: - Frame source
+
+    func refreshCameraSource() {
+        let selected: FrameSourceType = rayBanManager.glassesConnected ? .rayBan : .iPhone
+        if activeFrameSource != selected { activeFrameSource = selected }
+    }
 
     private func switchFrameSource() {
         cameraManager.stop()
@@ -721,9 +802,29 @@ final class SessionViewModel: ObservableObject {
     }
 
     private func handleUserSpeech(_ text: String) async {
+        // Active conversation cancels any pending 30 s audio auto-sleep timer
+        audioSleepTask?.cancel()
+        audioSleepTask = nil
         // Any spoken question/command resets the 60 s idle camera release timer
         thriftScanner.recordActivity()
         stylistScanner.recordActivity()
+        // If user declines further help after "Can I help you with anything else, sir?" → disable glasses audio immediately
+        if awaitingDismissFollowUp {
+            awaitingDismissFollowUp = false
+            if Self.isConversationDismiss(text) {
+                transcript.append(TranscriptMessage(role: .user, text: text))
+                transcript.append(TranscriptMessage(role: .system, text: "🔇 Glasses audio resting until needed"))
+                sleepGlassesAudio()
+                return
+            }
+        } else if !isProcessing, interviewStep == nil, authStep == nil, conditionStepIndex == nil,
+                  pendingPermission == nil, pendingClosetMoveTripId == nil, pendingConditionOfferItemId == nil,
+                  Self.isConversationDismiss(text) {
+            transcript.append(TranscriptMessage(role: .user, text: text))
+            transcript.append(TranscriptMessage(role: .system, text: "🔇 Glasses audio resting until needed"))
+            sleepGlassesAudio()
+            return
+        }
         // Open approval or follow-up question? Then "yes"/"no" is the answer to it.
         if let request = pendingPermission, let allow = Self.interpretYesNo(text) {
             await answerPermission(request, allow: allow)
@@ -825,6 +926,7 @@ final class SessionViewModel: ObservableObject {
 
         let id = "ios-\(UUID().uuidString.prefix(8))"
         let viaChannel = currentRoute == .pc && config.connectionMode == .channel
+        let userMsgIndex = transcript.count
         transcript.append(TranscriptMessage(id: id, role: .user, text: text, delivered: !viaChannel))
         currentTranscription = ""
         isProcessing = true
@@ -836,7 +938,11 @@ final class SessionViewModel: ObservableObject {
             || isStylistMode
             || Self.isStyleItemQuestion(text))
             && !Self.isWardrobePlanningQuestion(text)
-        let image = wantsPhoto ? await photoForQuestion() : nil
+        let captured = wantsPhoto ? await capturePreparedPhoto(mode: .rack, modeLabel: modeManager.activeMode.name) : nil
+        if let capId = captured?.captureId, transcript.indices.contains(userMsgIndex) {
+            transcript[userMsgIndex].captureId = capId
+        }
+        let image = captured?.data
 
         if currentRoute == .direct {
             await sendDirect(text: text, image: image)
@@ -853,42 +959,125 @@ final class SessionViewModel: ObservableObject {
         }
     }
 
+    /// Captures a photo, applies eye-level calibration + face-blurring when from the glasses,
+    /// stores the side-by-side pair in `chatCaptureStore`, and returns the exact JPEG sent to Claude.
+    private func capturePreparedPhoto(mode: GazeTargetMode, modeLabel: String,
+                                      preferHighRes: Bool = false) async -> (data: Data, image: UIImage, captureId: UUID)? {
+        refreshCameraSource()
+        let fromGlasses = activeFrameSource == .rayBan
+        let rawData = await captureRawPhoto(highResolution: preferHighRes)
+        guard let rawData, let rawUI = UIImage(data: rawData) else { return nil }
+        return prepareAndRecordImage(rawUI, mode: mode, modeLabel: modeLabel, fromGlasses: fromGlasses)
+    }
+
+    /// Prepares an existing UIImage at eye level (if from glasses), blurs faces, records into `chatCaptureStore`,
+    /// and updates the Settings "Last scan crop" preview.
+    private func prepareAndRecordImage(_ rawUI: UIImage, mode: GazeTargetMode, modeLabel: String,
+                                       fromGlasses: Bool) -> (data: Data, image: UIImage, captureId: UUID)? {
+        let result: GazeCropResult
+        if fromGlasses {
+            result = ImageTools.prepareEyeLevel(
+                rawUI,
+                mode: mode,
+                calibration: calibrationStore.calibration,
+                headRollDegrees: rayBanManager.activeHeadRollDegrees()
+            )
+        } else {
+            let up = ImageTools.normalizedUp(rawUI)
+            result = GazeCropResult(
+                originalOriented: up,
+                cropped: up,
+                normalizedBox: CGRect(x: 0, y: 0, width: 1, height: 1),
+                wasClampedHard: false,
+                rollAppliedDegrees: 0
+            )
+        }
+        let safeCrop = PrivacyImageProcessor.sanitizeForStorage(result.cropped)
+        guard let jpeg = ImageTools.jpeg(safeCrop, maxEdge: 1024, quality: 0.78) else { return nil }
+        calibrationStore.recordLastScan(
+            full: PrivacyImageProcessor.sanitizeForStorage(result.originalOriented),
+            crop: safeCrop,
+            gazeBox: result.normalizedBox,
+            clampedHard: result.wasClampedHard
+        )
+        let record = chatCaptureStore.record(
+            fullImage: result.originalOriented,
+            cropImage: safeCrop,
+            gazeBox: result.normalizedBox,
+            rollAppliedDegrees: result.rollAppliedDegrees,
+            modeLabel: modeLabel,
+            sourceLabel: fromGlasses ? "👓 Glasses" : "📱 iPhone",
+            wasClampedHard: result.wasClampedHard
+        )
+        return (jpeg, safeCrop, record.id)
+    }
+
+    /// Speaks one short calibration guidance line without appending scan clutter.
+    func speakCalibrationPrompt(_ text: String) {
+        restAfterSpeech = true
+        announcedScanHit = false
+        speak(text, audioPath: nil)
+    }
+
+    /// Saves completed calibration and logs the reference shot into chat (Prompt 12 Section 4 & 6).
+    func completeCameraCalibration(_ updated: CameraCalibration, referenceFrame: UIImage?) {
+        calibrationStore.calibration = updated
+        var captureId: UUID?
+        if let frame = referenceFrame {
+            let result = ImageTools.prepareEyeLevel(frame, mode: .rack, calibration: updated, headRollDegrees: nil)
+            calibrationStore.recordLastScan(
+                full: PrivacyImageProcessor.sanitizeForStorage(result.originalOriented),
+                crop: PrivacyImageProcessor.sanitizeForStorage(result.cropped),
+                gazeBox: result.normalizedBox,
+                clampedHard: result.wasClampedHard
+            )
+            captureId = chatCaptureStore.record(
+                fullImage: result.originalOriented,
+                cropImage: result.cropped,
+                gazeBox: result.normalizedBox,
+                rollAppliedDegrees: result.rollAppliedDegrees,
+                modeLabel: "Calibration",
+                wasClampedHard: result.wasClampedHard
+            ).id
+        }
+        transcript.append(TranscriptMessage(
+            role: .assistant,
+            text: String(format: "Calibrated eye level, sir (Y %.2f, roll %.1f°).", updated.rackGaze.y, updated.rollOffsetDegrees),
+            captureId: captureId
+        ))
+    }
+
     /// Photo for a question: iPhone viewfinder → current frame; glasses → briefly turn the camera on, take a photo, turn it off again
     private func photoForQuestion() async -> Data? {
-        if activeFrameSource == .iPhone, let frame = activeSource.consumeFrame() {
-            lastPhoto = (frame, Date())
-            return frame
-        }
-        let photo = await takePhoto()
-        if photo == nil {
-            notice = activeFrameSource == .rayBan
-                ? "Glasses could not take a photo – asking without an image"
-                : "No camera image – asking without an image"
-        }
-        return photo
+        await takePhoto()
     }
 
-    /// Take a fresh photo and remember it as "the photo from just now". Glasses first – if they can't right now,
-    /// the iPhone camera steps in (if the app is open).
     private func takePhoto() async -> Data? {
-        var captured = await activeSource.capturePhoto()
-        if captured == nil, activeFrameSource == .rayBan, let fallback = await iPhoneFallbackPhoto() {
-            notice = "Glasses not ready – photo with the iPhone camera"
-            captured = fallback
-        }
-        guard let photo = captured else { return nil }
-        lastPhoto = (photo, Date())
-        transcript.append(TranscriptMessage(role: .system, text: "📸 Photo sent to Claude"))
-        return photo
+        guard let prepared = await capturePreparedPhoto(mode: .rack, modeLabel: modeManager.activeMode.name) else { return nil }
+        lastPhoto = (prepared.data, Date())
+        transcript.append(TranscriptMessage(role: .system, text: "Captured view", captureId: prepared.captureId))
+        return prepared.data
     }
 
-    /// Fallback photo with the iPhone camera (only when the app is in the foreground – otherwise iOS blocks the camera)
-    private func iPhoneFallbackPhoto() async -> Data? {
-        guard UIApplication.shared.applicationState == .active else { return nil }
+    private func captureRawPhoto(highResolution: Bool = false) async -> Data? {
+        refreshCameraSource()
+        if activeFrameSource == .rayBan {
+            if !rayBanManager.isRunning { try? rayBanManager.start() }
+            switch await rayBanManager.capturePhotoResult(highResolution: highResolution) {
+            case .success(let data): return data
+            case .failure(let failure):
+                notice = failure.message
+                transcript.append(TranscriptMessage(role: .system, text: failure.message))
+                return nil
+            }
+        }
+        guard UIApplication.shared.applicationState == .active else {
+            notice = "Open the app to use the iPhone camera, sir."
+            return nil
+        }
         let wasRunning = cameraManager.isRunning
         if !wasRunning {
             guard (try? cameraManager.start()) != nil else { return nil }
-            // Let the camera start up and expose briefly (max. 2 s)
             for _ in 0..<20 where !cameraManager.isRunning {
                 try? await Task.sleep(nanoseconds: 100_000_000)
             }
@@ -896,6 +1085,9 @@ final class SessionViewModel: ObservableObject {
         }
         let photo = await cameraManager.capturePhoto()
         if !wasRunning { cameraManager.stop() }
+        if let photo, let image = UIImage(data: photo) {
+            CameraDiagnostics.shared.log("source=iPhone pixels=\(image.cgImage?.width ?? 0)x\(image.cgImage?.height ?? 0) orientation=\(image.imageOrientation.rawValue)")
+        }
         return photo
     }
 
@@ -957,7 +1149,17 @@ final class SessionViewModel: ObservableObject {
             if thriftScanner.isScanning { thriftScanner.addUsage(answer.usage) }
             if stylistScanner.isScanning { stylistScanner.addUsage(answer.usage) }
             finishProcessing()
-            speak(answer.text, audioPath: nil)
+            let trimmedReply = answer.text.trimmingCharacters(in: .whitespacesAndNewlines)
+            let endsWithQuestion = trimmedReply.hasSuffix("?")
+            let spokenReply: String
+            if config.autoListen && !endsWithQuestion && !stylistScanner.isScanning && !thriftScanner.isScanning {
+                awaitingDismissFollowUp = true
+                spokenReply = trimmedReply + " Can I help you with anything else, sir?"
+            } else {
+                awaitingDismissFollowUp = false
+                spokenReply = answer.text
+            }
+            speak(spokenReply, audioPath: nil)
         } catch {
             errorMessage = error.localizedDescription
             finishProcessing()
@@ -1285,6 +1487,25 @@ final class SessionViewModel: ObservableObject {
             self?.usageTracker.recordClaude(usage, model: ThriftScanClient.model, isScan: true)
         }
         scanner.onDeviceSkip = { [weak self] in self?.usageTracker.recordOnDeviceSkip() }
+        scanner.onScanPrepared = { [weak self] eyeLevel, usedFallback in
+            guard let self else { return }
+            self.calibrationStore.recordLastScan(
+                full: PrivacyImageProcessor.sanitizeForStorage(eyeLevel.originalOriented),
+                crop: PrivacyImageProcessor.sanitizeForStorage(eyeLevel.cropped),
+                gazeBox: eyeLevel.normalizedBox,
+                clampedHard: eyeLevel.wasClampedHard
+            )
+            self.chatCaptureStore.record(
+                fullImage: eyeLevel.originalOriented,
+                cropImage: eyeLevel.cropped,
+                gazeBox: eyeLevel.normalizedBox,
+                rollAppliedDegrees: eyeLevel.rollAppliedDegrees,
+                modeLabel: "Thrift",
+                wasClampedHard: eyeLevel.wasClampedHard,
+                usedFullFrameFallback: usedFallback,
+                addToRecentStrip: true
+            )
+        }
         scanner.onHit = { [weak self] result, evidence in self?.announceScanHit(result, evidence: evidence) }
         scanner.onStop = { [weak self] reason in self?.thriftScanStopped(reason) }
 
@@ -1373,8 +1594,21 @@ final class SessionViewModel: ObservableObject {
         guard thriftScanner.isScanning, !isProcessing, !speechManager.isSpeaking,
               state == .standby || state == .idle else { return }
         let tag = evidence?.displayRange ?? result.resale
-        transcript.append(TranscriptMessage(role: .system,
-            text: "🏷 \(result.say)" + (tag.isEmpty ? "" : " (\(tag))")))
+        var captureId: UUID?
+        if let hit = thriftScanner.lastHit, let eye = hit.eyeLevelCapture {
+            captureId = chatCaptureStore.record(
+                fullImage: eye.originalOriented,
+                cropImage: eye.cropped,
+                gazeBox: eye.normalizedBox,
+                rollAppliedDegrees: eye.rollAppliedDegrees,
+                modeLabel: "Thrift",
+                wasClampedHard: eye.wasClampedHard,
+                usedFullFrameFallback: hit.usedFullFrameFallback
+            ).id
+        }
+        transcript.append(TranscriptMessage(role: .assistant,
+            text: "🏷 \(result.say)" + (tag.isEmpty ? "" : " (\(tag))"),
+            captureId: captureId))
         UINotificationFeedbackGenerator().notificationOccurred(.success)
         speechManager.stopListening()
         state = .speaking
@@ -1443,7 +1677,7 @@ final class SessionViewModel: ObservableObject {
             .filter { Date().timeIntervalSince($0.date) < saveThatValidity * 2 }
             .max { $0.date < $1.date }
         var photo = recent?.photo ?? (rayBanManager.isRunning ? (rayBanManager.latestScanImage ?? rayBanManager.latestImage) : nil)
-        if photo == nil, let data = await activeSource.capturePhoto() { photo = UIImage(data: data) }
+        if photo == nil, let data = await takePhoto() { photo = UIImage(data: data) }
         guard let photo else {
             announce("I couldn't get a picture to save.")
             return
@@ -1534,7 +1768,7 @@ final class SessionViewModel: ObservableObject {
             }
             photo = snapped
             let prompt = thrift.scanPrompt(marketplace: market)
-            if let (firstRes, firstUsage) = try? await quickScanClient.scan(image: snapped, systemPrompt: prompt, apiKey: config.anthropicAPIKey) {
+            if let (firstRes, firstUsage) = try? await quickScanClient.scan(image: snapped, systemPrompt: prompt, apiKey: config.anthropicAPIKey, useGazeCrop: false) {
                 var res = firstRes
                 sessionUsage.add(firstUsage)
                 usageTracker.recordClaude(firstUsage, model: ThriftScanClient.model, isScan: false)
@@ -1544,7 +1778,7 @@ final class SessionViewModel: ObservableObject {
                    let hints = await priceStore.identifyWithVision(image: snapped), !hints.isEmpty,
                    let (refined, extra) = try? await quickScanClient.scan(image: snapped, systemPrompt: prompt,
                                                                           apiKey: config.anthropicAPIKey,
-                                                                          visualHints: hints.promptHint) {
+                                                                          visualHints: hints.promptHint, useGazeCrop: false) {
                     sessionUsage.add(extra)
                     usageTracker.recordClaude(extra, model: ThriftScanClient.model, isScan: false)
                     if let refined { res = refined }
@@ -1667,6 +1901,25 @@ final class SessionViewModel: ObservableObject {
             self?.usageTracker.recordClaude(usage, model: ClaudeOneShot.model, isScan: true)
         }
         scanner.onDeviceSkip = { [weak self] in self?.usageTracker.recordOnDeviceSkip() }
+        scanner.onScanPrepared = { [weak self] eyeLevel, usedFallback in
+            guard let self else { return }
+            self.calibrationStore.recordLastScan(
+                full: PrivacyImageProcessor.sanitizeForStorage(eyeLevel.originalOriented),
+                crop: PrivacyImageProcessor.sanitizeForStorage(eyeLevel.cropped),
+                gazeBox: eyeLevel.normalizedBox,
+                clampedHard: eyeLevel.wasClampedHard
+            )
+            self.chatCaptureStore.record(
+                fullImage: eyeLevel.originalOriented,
+                cropImage: eyeLevel.cropped,
+                gazeBox: eyeLevel.normalizedBox,
+                rollAppliedDegrees: eyeLevel.rollAppliedDegrees,
+                modeLabel: "Stylist",
+                wasClampedHard: eyeLevel.wasClampedHard,
+                usedFullFrameFallback: usedFallback,
+                addToRecentStrip: true
+            )
+        }
         scanner.onViewUpdated = { [weak self] items in self?.viewResolver.update(from: items) }
         scanner.onRemark = { [weak self] remark in self?.speakStylistRemark(remark) }
         scanner.onNote = { [weak self] note in
@@ -1831,6 +2084,18 @@ final class SessionViewModel: ObservableObject {
             ), photo: seen.photo)
             currentFocusItemId = record.id
             pendingConditionOfferItemId = remark.offersConditionCheck ? record.id : nil
+            if let eye = seen.eyeLevelCapture {
+                let cap = chatCaptureStore.record(
+                    fullImage: eye.originalOriented,
+                    cropImage: eye.cropped,
+                    gazeBox: eye.normalizedBox,
+                    rollAppliedDegrees: eye.rollAppliedDegrees,
+                    modeLabel: "Stylist",
+                    wasClampedHard: eye.wasClampedHard,
+                    usedFullFrameFallback: seen.usedFullFrameFallback
+                )
+                pendingStylistRemarkCaptureId = cap.id
+            }
         }
 
         let priority: RemarkPriorityQueue.Priority
@@ -1845,9 +2110,13 @@ final class SessionViewModel: ObservableObject {
         drainRemarkQueue()
     }
 
+    private var pendingStylistRemarkCaptureId: UUID?
+
     private func drainRemarkQueue() {
         guard let next = remarkQueue.popReady(addressPrefix: stylistStore.settings.addressPrefix) else { return }
-        transcript.append(TranscriptMessage(role: .system, text: next.transcript))
+        let capId = pendingStylistRemarkCaptureId
+        pendingStylistRemarkCaptureId = nil
+        transcript.append(TranscriptMessage(role: .assistant, text: next.spoken, captureId: capId))
         UINotificationFeedbackGenerator().notificationOccurred(.success)
         speechManager.stopListening()
         state = .speaking
@@ -1932,7 +2201,7 @@ final class SessionViewModel: ObservableObject {
         let recentPrice = lastPriceCheckHit.flatMap { Date().timeIntervalSince($0.date) < saveThatValidity * 2 ? $0 : nil }
         var photo = seen?.photo ?? recentPrice?.photo
         if photo == nil, rayBanManager.isRunning { photo = rayBanManager.latestScanImage ?? rayBanManager.latestImage }
-        if photo == nil, let data = await activeSource.capturePhoto() { photo = UIImage(data: data) }
+        if photo == nil, let data = await takePhoto() { photo = UIImage(data: data) }
         let item = seen?.item
         let brand = item?.brand ?? recentPrice?.result.brand ?? ""
         let itemName = item?.item ?? recentPrice?.result.item ?? ""
@@ -2143,28 +2412,27 @@ final class SessionViewModel: ObservableObject {
             return
         }
         guard !isProcessing else { return }
-        let frame1 = await photoForQuestion()
+        let cap1 = await capturePreparedPhoto(mode: .rack, modeLabel: "Rescan", preferHighRes: true)
         try? await Task.sleep(nanoseconds: 350_000_000)
-        let frame2 = await photoForQuestion()
-        // Pick the sharper of the two fresh frames (at full 1024 px in DirectClaudeClient)
-        let bestData: Data?
-        if let d1 = frame1, let d2 = frame2,
-           let i1 = UIImage(data: d1), let i2 = UIImage(data: d2),
-           let s1 = GrayThumbnail(i1, side: GrayThumbnail.sharpnessSide)?.sharpness,
-           let s2 = GrayThumbnail(i2, side: GrayThumbnail.sharpnessSide)?.sharpness {
-            bestData = s2 > s1 ? d2 : d1
+        let cap2 = await capturePreparedPhoto(mode: .rack, modeLabel: "Rescan", preferHighRes: true)
+        let chosen: (data: Data, image: UIImage, captureId: UUID)?
+        if let c1 = cap1, let c2 = cap2,
+           let s1 = GrayThumbnail(c1.image, side: GrayThumbnail.sharpnessSide)?.sharpness,
+           let s2 = GrayThumbnail(c2.image, side: GrayThumbnail.sharpnessSide)?.sharpness {
+            chosen = s2 > s1 ? c2 : c1
         } else {
-            bestData = frame1 ?? frame2
+            chosen = cap1 ?? cap2
         }
-        guard bestData != nil else {
+        guard let chosen else {
             announce("I couldn't get a clear fresh frame, sir.")
             return
         }
+        transcript.append(TranscriptMessage(role: .user, text: "Rescan", captureId: chosen.captureId))
         isProcessing = true
         goIdle()
         await sendDirect(
             text: "Rescan this view closely. Give a concise fuller read of the main items in view: fabric, condition, visible size (compared to my sizes), and honest labeled price.",
-            image: bestData
+            image: chosen.data
         )
     }
 
@@ -2467,6 +2735,13 @@ final class SessionViewModel: ObservableObject {
             transcript.append(TranscriptMessage(role: .user, text: text))
             await startConditionInspection(targetItemId: nil)
             return true
+
+        case .calibrateCamera:
+            transcript.append(TranscriptMessage(role: .user, text: text))
+            if stylistScanner.isScanning { stopStylistScan() }
+            if thriftScanner.isScanning { stopThriftScan() }
+            showCalibrationSheet = true
+            return true
         }
     }
 
@@ -2572,6 +2847,13 @@ final class SessionViewModel: ObservableObject {
     // MARK: My Closet, Tag Reading & Guided Authenticity Check (Upgrades 6 & 7)
 
     /// Catalogs an image into My Closet using one small Haiku call (thinking off).
+    func addClosetItemFromCamera() async -> String {
+        guard let prepared = await capturePreparedPhoto(mode: .closeUp, modeLabel: "Closet", preferHighRes: true) else { return notice ?? "Camera unavailable" }
+        let result = await addClosetItem(from: prepared.image)
+        transcript.append(TranscriptMessage(role: .system, text: result, captureId: prepared.captureId))
+        return result
+    }
+
     func addClosetItem(from image: UIImage) async -> String {
         guard config.hasDirectKey else {
             return "Add your Claude API key in Settings → No PC first."
@@ -2594,13 +2876,20 @@ final class SessionViewModel: ObservableObject {
             announce("Adding to your closet needs your Claude API key under Settings, No PC, sir.")
             return
         }
-        var photo = rayBanManager.isRunning ? (rayBanManager.latestScanImage ?? rayBanManager.latestImage) : nil
-        if photo == nil, let data = await photoForQuestion() { photo = UIImage(data: data) }
-        guard let photo else {
+        let prepared: (data: Data, image: UIImage, captureId: UUID)?
+        if rayBanManager.isRunning, let live = rayBanManager.latestScanImage ?? rayBanManager.latestImage {
+            prepared = prepareAndRecordImage(live, mode: .closeUp, modeLabel: "Closet", fromGlasses: true)
+        } else {
+            prepared = await capturePreparedPhoto(mode: .closeUp, modeLabel: "Closet")
+        }
+        guard let prepared else {
             announce("I couldn't capture a clear photo to add to your closet, sir.")
             return
         }
-        let message = await addClosetItem(from: photo)
+        let message = await addClosetItem(from: prepared.image)
+        if let lastIdx = transcript.indices.last {
+            transcript[lastIdx].captureId = prepared.captureId
+        }
         if message.hasPrefix("Added") { Chime.shared.playSaved() }
         announce(stylistStore.settings.polite(message.trimmingCharacters(in: CharacterSet(charactersIn: "."))), note: false)
     }
@@ -2656,13 +2945,17 @@ final class SessionViewModel: ObservableObject {
             announce("Looking up a manufacturer tag needs your Claude API key, sir.")
             return
         }
-        var photo = rayBanManager.isRunning ? (rayBanManager.latestScanImage ?? rayBanManager.latestImage) : nil
-        if photo == nil, let data = await photoForQuestion() { photo = UIImage(data: data) }
-        guard let photo else {
+        let prepared: (data: Data, image: UIImage, captureId: UUID)?
+        if rayBanManager.isRunning, let live = rayBanManager.latestScanImage ?? rayBanManager.latestImage {
+            prepared = prepareAndRecordImage(live, mode: .closeUp, modeLabel: "Tag", fromGlasses: true)
+        } else {
+            prepared = await capturePreparedPhoto(mode: .closeUp, modeLabel: "Tag", preferHighRes: true)
+        }
+        guard let prepared else {
             announce("I couldn't capture the tag, sir.")
             return
         }
-        let insights = TagReader.inspect(image: photo, profile: styleStore.profile)
+        let insights = TagReader.inspect(image: prepared.image, profile: styleStore.profile)
         let labelBrand = stylistScanner.currentItem()?.item.brand ?? thriftScanner.lastScan?.result.brand
         if insights.rnNumber != nil || insights.caNumber != nil {
             do {
@@ -2675,7 +2968,7 @@ final class SessionViewModel: ObservableObject {
                 )
                 addStylistUsage(usage)
                 let extra = insights.briefSummary.isEmpty ? "" : " (\(insights.briefSummary))"
-                transcript.append(TranscriptMessage(role: .assistant, text: reply + extra))
+                transcript.append(TranscriptMessage(role: .assistant, text: reply + extra, captureId: prepared.captureId))
                 announce(reply, note: false)
                 return
             } catch {
@@ -2684,9 +2977,12 @@ final class SessionViewModel: ObservableObject {
         }
         if !insights.briefSummary.isEmpty {
             let line = "\(stylistStore.settings.addressPrefix)I couldn't see an RN or CA number, but the tag shows \(insights.briefSummary)."
+            transcript.append(TranscriptMessage(role: .assistant, text: line, captureId: prepared.captureId))
             announce(line, note: false)
         } else {
-            announce("Hold the care tag a little closer so I can read the RN or CA number, sir.")
+            let line = "Hold the care tag a little closer so I can read the RN or CA number, sir."
+            transcript.append(TranscriptMessage(role: .assistant, text: line, captureId: prepared.captureId))
+            announce(line, note: false)
         }
     }
 
@@ -2712,13 +3008,13 @@ final class SessionViewModel: ObservableObject {
             return
         }
         if !StylistCommand.isSkip(text) {
-            let wantPhone = text.lowercased().contains("phone")
-            var data = wantPhone ? await iPhoneFallbackPhoto() : await activeSource.capturePhoto()
-            if data == nil, !wantPhone { data = await iPhoneFallbackPhoto() }
-            guard let data, let image = UIImage(data: data) else {
+            let wantPhone = !rayBanManager.glassesConnected
+            guard let prepared = await capturePreparedPhoto(mode: .closeUp, modeLabel: "Authenticity", preferHighRes: true) else {
                 askInterview("I couldn't capture that close-up, sir. Try again or say skip.")
                 return
             }
+            if let index = transcript.indices.last { transcript[index].captureId = prepared.captureId }
+            let image = prepared.image
             // Blur gate: close-up stitching requires high sharpness; prompt iPhone camera if soft
             if !wantPhone,
                let detail = GrayThumbnail(image, side: GrayThumbnail.sharpnessSide),
@@ -2735,7 +3031,8 @@ final class SessionViewModel: ObservableObject {
                     authFindings.append(finding)
                     let reasonLine = finding.reasons.joined(separator: "; ")
                     transcript.append(TranscriptMessage(role: .system,
-                        text: "🔍 \(step.shortLabel.capitalized): \(finding.rating.rawValue)" + (reasonLine.isEmpty ? "" : " – \(reasonLine)")))
+                        text: "🔍 \(step.shortLabel.capitalized): \(finding.rating.rawValue)" + (reasonLine.isEmpty ? "" : " – \(reasonLine)"),
+                        captureId: prepared.captureId))
                 }
             } catch {
                 transcript.append(TranscriptMessage(role: .system, text: "🔍 Close-up check failed – moving on"))
@@ -2804,20 +3101,19 @@ final class SessionViewModel: ObservableObject {
         }
         var flawAlert: String?
         if !StylistCommand.isSkip(text) {
-            let wantPhone = low.contains("phone")
-            var data = wantPhone ? await iPhoneFallbackPhoto() : await activeSource.capturePhoto()
-            if data == nil, !wantPhone { data = await iPhoneFallbackPhoto() }
-            guard let data, let rawImage = UIImage(data: data) else {
+            let wantPhone = !rayBanManager.glassesConnected
+            guard let prepared = await capturePreparedPhoto(mode: .closeUp, modeLabel: "Condition", preferHighRes: true) else {
                 askInterview("I couldn't capture that view, sir. Try again or say skip.")
                 return
             }
+            if let index = transcript.indices.last { transcript[index].captureId = prepared.captureId }
+            let safeImage = prepared.image
             if !wantPhone,
-               let detail = GrayThumbnail(rawImage, side: GrayThumbnail.sharpnessSide),
+               let detail = GrayThumbnail(safeImage, side: GrayThumbnail.sharpnessSide),
                detail.sharpness < AuthenticityClient.minCloseUpSharpness {
                 askInterview("That close-up is a touch soft, sir. Hold steady or use your phone camera and say phone.")
                 return
             }
-            let safeImage = PrivacyImageProcessor.sanitizeForStorage(rawImage)
             if let itemId = conditionItemId {
                 unifiedStore.addInspectionPhoto(safeImage, to: itemId, viewLabel: step.label)
             }
@@ -2830,7 +3126,8 @@ final class SessionViewModel: ObservableObject {
                     conditionResults.append(result)
                     let flawNote = result.flaws.first.map { " — \($0.severity) \($0.type) at \($0.location)" } ?? ""
                     transcript.append(TranscriptMessage(role: .system,
-                        text: "🔎 \(step.label.capitalized): Grade \(result.grade.rawValue) (\(result.score)/10)\(flawNote)"))
+                        text: "🔎 \(step.label.capitalized): Grade \(result.grade.rawValue) (\(result.score)/10)\(flawNote)",
+                        captureId: prepared.captureId))
                     if let bad = result.flaws.first(where: { $0.severity == "major" || $0.severity == "moderate" }) {
                         flawAlert = "I spot a \(bad.severity) \(bad.type) at the \(bad.location). "
                     }

@@ -78,6 +78,8 @@ struct TranscriptMessage: Identifiable, Equatable {
     let timestamp: Date
     let toolCalls: [String]
     let attachments: [Attachment]
+    /// Local eye-level capture pair (full frame with gaze box + exact sent crop) stored in `ChatCaptureStore`
+    var captureId: UUID?
     var delivered: Bool
 
     enum Role {
@@ -87,13 +89,14 @@ struct TranscriptMessage: Identifiable, Equatable {
     }
 
     init(id: String = UUID().uuidString, role: Role, text: String, toolCalls: [String] = [],
-         attachments: [Attachment] = [], delivered: Bool = true) {
+         attachments: [Attachment] = [], captureId: UUID? = nil, delivered: Bool = true) {
         self.id = id
         self.role = role
         self.text = text
         self.timestamp = Date()
         self.toolCalls = toolCalls
         self.attachments = attachments
+        self.captureId = captureId
         self.delivered = delivered
     }
 }

@@ -900,19 +900,91 @@ enum ImageTools {
         scaled(image, maxEdge: maxEdge).jpegData(compressionQuality: quality)
     }
 
-    /// Crops to the center region (`fraction` of width & height, default 60%) so scans send fewer
-    /// image tokens with better detail on tags and the garment directly in view.
-    static func cropCenter(_ image: UIImage, fraction: CGFloat = 0.60) -> UIImage {
-        let clamped = min(max(fraction, 0.2), 1.0)
-        guard clamped < 0.99, let cgImage = cgImage(of: image) else { return image }
+    /// Renders `image` into an upright (`.up`) bitmap when `imageOrientation != .up` so pixel coordinates
+    /// match visual top-left coordinates reliably across DAT frames, photos, and iPhone captures.
+    static func normalizedUp(_ image: UIImage) -> UIImage {
+        guard image.imageOrientation != .up, image.size.width > 0, image.size.height > 0 else { return image }
+        let format = UIGraphicsImageRendererFormat()
+        format.scale = image.scale
+        return UIGraphicsImageRenderer(size: image.size, format: format).image { _ in
+            image.draw(in: CGRect(origin: .zero, size: image.size))
+        }
+    }
+
+    /// Rotates `image` in place by `degrees` (positive = counter-clockwise in CoreImage / clockwise visually)
+    /// using Core Image while keeping the original canvas size. Fast and clipped cleanly to extent.
+    static func rotateLevel(_ image: UIImage, degrees: Double) -> UIImage {
+        let upright = normalizedUp(image)
+        guard abs(degrees) > 0.01, let cg = cgImage(of: upright) else { return upright }
+        let ci = CIImage(cgImage: cg)
+        let extent = ci.extent
+        let cx = extent.midX
+        let cy = extent.midY
+        // Core Image uses bottom-left Y-up coordinates: negate radians so positive degrees rotate clockwise visually
+        let radians = CGFloat(-degrees * .pi / 180.0)
+        let transform = CGAffineTransform(translationX: cx, y: cy)
+            .rotated(by: radians)
+            .translatedBy(x: -cx, y: -cy)
+        let rotated = ci.transformed(by: transform).cropped(to: extent)
+        guard let outCG = ciContext.createCGImage(rotated, from: extent) else { return upright }
+        return UIImage(cgImage: outCG, scale: upright.scale, orientation: .up)
+    }
+
+    /// Crops to a window centered on normalized top-left `gaze`, sliding (never shrinking)
+    /// when near edges, and respecting `imageOrientation`. Pass `fullWidth: true` to stretch
+    /// horizontally across the entire glasses lens width while framing vertically at eye level.
+    static func cropGaze(_ image: UIImage, gaze: CGPoint, fraction: CGFloat = 0.60, fullWidth: Bool = false) -> UIImage {
+        let upright = normalizedUp(image)
+        let (window, _) = CameraCalibration.gazeWindowRect(gaze: gaze, fraction: fraction, fullWidth: fullWidth)
+        guard (window.width < 0.99 || window.height < 0.99), let cgImage = cgImage(of: upright) else { return upright }
         let w = CGFloat(cgImage.width)
         let h = CGFloat(cgImage.height)
-        guard w > 64, h > 64 else { return image }
-        let cw = (w * clamped).rounded()
-        let ch = (h * clamped).rounded()
-        let rect = CGRect(x: ((w - cw) / 2).rounded(), y: ((h - ch) / 2).rounded(), width: cw, height: ch)
-        guard let cropped = cgImage.cropping(to: rect) else { return image }
-        return UIImage(cgImage: cropped, scale: image.scale, orientation: image.imageOrientation)
+        guard w > 64, h > 64 else { return upright }
+        let rect = CGRect(
+            x: (window.origin.x * w).rounded(),
+            y: (window.origin.y * h).rounded(),
+            width: min((window.width * w).rounded(), w),
+            height: min((window.height * h).rounded(), h)
+        )
+        let clampedRect = CGRect(
+            x: min(max(rect.origin.x, 0), max(0, w - rect.width)),
+            y: min(max(rect.origin.y, 0), max(0, h - rect.height)),
+            width: rect.width,
+            height: rect.height
+        )
+        guard let cropped = cgImage.cropping(to: clampedRect) else { return upright }
+        return UIImage(cgImage: cropped, scale: upright.scale, orientation: .up)
+    }
+
+    /// Full eye-level preparation: orient upright → apply IMU horizon roll correction (if fresh & > 3°)
+    /// → crop to calibrated wide eye-level gaze window (never zoomed into the bottom of the frame).
+    static func prepareEyeLevel(
+        _ image: UIImage,
+        mode: GazeTargetMode,
+        calibration: CameraCalibration = CameraCalibration.currentSnapshot(),
+        headRollDegrees: Double? = nil
+    ) -> GazeCropResult {
+        let upright = normalizedUp(image)
+        let rollCorrection = CameraCalibration.effectiveRollCorrectionDegrees(
+            headRollDegrees: headRollDegrees,
+            rollOffsetDegrees: calibration.rollOffsetDegrees,
+            enabled: calibration.rollCorrectionEnabled
+        )
+        let levelled = abs(rollCorrection) > 0.01 ? rotateLevel(upright, degrees: rollCorrection) : upright
+        let gaze = calibration.gazePoint(for: mode)
+        let (window, clampedHard) = CameraCalibration.gazeWindowRect(
+            gaze: gaze,
+            fraction: calibration.cropFraction,
+            fullWidth: calibration.wideEyeLevel
+        )
+        let cropped = cropGaze(levelled, gaze: gaze, fraction: calibration.cropFraction, fullWidth: calibration.wideEyeLevel)
+        return GazeCropResult(
+            originalOriented: levelled,
+            cropped: cropped,
+            normalizedBox: window,
+            wasClampedHard: clampedHard,
+            rollAppliedDegrees: rollCorrection
+        )
     }
 
     static func scaled(_ image: UIImage, maxEdge: CGFloat) -> UIImage {

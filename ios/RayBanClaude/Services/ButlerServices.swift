@@ -235,11 +235,19 @@ enum ButlerCommand: Equatable {
     case whatsMissingCloset
     case costToday
     case inspectCondition
+    case calibrateCamera
 
     static func parse(_ raw: String) -> ButlerCommand? {
         let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
         let lower = trimmed.lowercased()
         let cleaned = lower.replacingOccurrences(of: "?", with: "").replacingOccurrences(of: ".", with: "").trimmingCharacters(in: .whitespaces)
+
+        // Eye-level camera calibration (Prompt 12)
+        if cleaned == "calibrate" || cleaned == "recalibrate" || cleaned.contains("calibrate eye level")
+            || cleaned.contains("calibrate camera") || cleaned.contains("calibrate glasses")
+            || cleaned.contains("eye level calibration") {
+            return .calibrateCamera
+        }
 
         // Condition grading (Upgrade 11)
         if cleaned.contains("inspect it") || cleaned.contains("inspect this") || cleaned.contains("check the condition")

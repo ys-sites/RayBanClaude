@@ -80,7 +80,7 @@ final class PriceDataStore: ObservableObject {
 
         let croppedJPEG: Data?
         if allowEbay, let image, let faceSafe = PrivacyImageProcessor.sanitizeForExternalAPI(image) {
-            croppedJPEG = PriceDataService.centerCroppedJPEG(faceSafe)
+            croppedJPEG = PriceDataService.gazeCroppedJPEG(faceSafe)
         } else {
             croppedJPEG = nil
         }
@@ -105,7 +105,7 @@ final class PriceDataStore: ObservableObject {
         let current = settings
         guard current.canUseGoogleVision, visionCalls < current.visionCap else { return nil }
         guard let faceSafe = PrivacyImageProcessor.sanitizeForExternalAPI(image),
-              let jpeg = PriceDataService.centerCroppedJPEG(faceSafe, maxEdge: 640, quality: 0.7) else { return nil }
+              let jpeg = PriceDataService.gazeCroppedJPEG(faceSafe, maxEdge: 640, quality: 0.7) else { return nil }
         visionCalls += 1
         return await service.webDetection(imageJPEG: jpeg, apiKey: current.googleVisionAPIKey)
     }
@@ -643,15 +643,10 @@ actor PriceDataService {
         return String(flat.prefix(max))
     }
 
-    /// Center-crops 75% of the glasses frame (where the item in focus sits) and scales for fast upload.
-    nonisolated static func centerCroppedJPEG(_ image: UIImage, maxEdge: CGFloat = 512, quality: CGFloat = 0.65) -> Data? {
-        guard let cg = ImageTools.cgImage(of: image) else {
-            return ImageTools.jpeg(image, maxEdge: maxEdge, quality: quality)
-        }
-        let w = CGFloat(cg.width)
-        let h = CGFloat(cg.height)
-        let cropRect = CGRect(x: w * 0.125, y: h * 0.125, width: w * 0.75, height: h * 0.75).integral
-        let cropped = cg.cropping(to: cropRect).map { UIImage(cgImage: $0) } ?? image
+    /// Crops around the calibrated eye-level rack gaze point (respecting orientation) and scales for fast upload.
+    nonisolated static func gazeCroppedJPEG(_ image: UIImage, maxEdge: CGFloat = 512, quality: CGFloat = 0.65) -> Data? {
+        let cal = CameraCalibration.currentSnapshot()
+        let cropped = ImageTools.cropGaze(image, gaze: cal.rackGaze, fraction: max(cal.cropFraction, 0.70))
         return ImageTools.jpeg(cropped, maxEdge: maxEdge, quality: quality)
     }
 

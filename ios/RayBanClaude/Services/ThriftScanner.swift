@@ -134,6 +134,12 @@ final class PauseDetector: @unchecked Sendable {
     /// A change, not the distance to gravity – that works whether or not the SDK removes gravity.
     private let accelerationThreshold: Float = 1.5
     private var previousAcceleration: SIMD3<Float>?
+    /// Low-pass filtered gravity vector (α = 0.10) for IMU horizon roll correction (Prompt 12 Section 3)
+    private var filteredGravity: SIMD3<Float>?
+    private var lastGravitySample: TimeInterval = 0
+    private var debugAccelLogCount = 0
+    private let gravityAlpha: Float = 0.10
+    private let gravityFreshWindow: TimeInterval = 0.5
     /// Picture change above this (0–255 mean difference of 32×32 thumbnails) counts as moving
     private let pictureThreshold: Double = 9
     /// IMU counts as live if a sample arrived this recently
@@ -155,6 +161,8 @@ final class PauseDetector: @unchecked Sendable {
         lastThumbnailAt = 0
         previous = nil
         previousAcceleration = nil
+        filteredGravity = nil
+        lastGravitySample = 0
     }
 
     /// Glasses IMU sample (gyroscope in rad/s, accelerometer in m/s²)
@@ -174,6 +182,23 @@ final class PauseDetector: @unchecked Sendable {
                 if (change * change).sum().squareRoot() > accelerationThreshold { moving = true }
             }
             previousAcceleration = acceleration
+            if let g = filteredGravity {
+                filteredGravity = g * (1.0 - gravityAlpha) + acceleration * gravityAlpha
+            } else {
+                filteredGravity = acceleration
+            }
+            lastGravitySample = t
+            if debugAccelLogCount < 30 {
+                CameraDiagnostics.shared.log("IMU acceleration x=\(acceleration.x) y=\(acceleration.y) z=\(acceleration.z)")
+            }
+            #if DEBUG
+            if debugAccelLogCount < 3 {
+                debugAccelLogCount += 1
+                let mag = (acceleration * acceleration).sum().squareRoot()
+                print(String(format: "[Calibration] IMU accel #%d: (x=%.2f, y=%.2f, z=%.2f) |a|=%.2f m/s²",
+                             debugAccelLogCount, acceleration.x, acceleration.y, acceleration.z, mag))
+            }
+            #endif
         }
         lastMotionSample = t
         if moving { lastHeadMovement = t }
@@ -215,6 +240,15 @@ final class PauseDetector: @unchecked Sendable {
         lock.lock(); defer { lock.unlock() }
         guard lastMotionSample > 0, now - lastMotionSample < 5.0 else { return nil }
         return yawRadians
+    }
+
+    /// Head roll angle (degrees) from low-pass filtered gravity when fresh (< 0.5 s) and gravity is present
+    /// (9.81 ± 1.5 m/s²). Returns nil silently if the SDK strips gravity or IMU is stale.
+    func currentHeadRollDegrees() -> Double? {
+        lock.lock(); defer { lock.unlock() }
+        guard lastGravitySample > 0, now - lastGravitySample < gravityFreshWindow,
+              let g = filteredGravity else { return nil }
+        return CameraCalibration.rollAngleDegrees(fromGravity: g)
     }
 }
 
@@ -301,11 +335,15 @@ struct ThriftScanClient {
     enum ScanError: Error { case badResponse(Int), offline }
 
     /// - Parameters:
-    ///   - cropCenter: send only the center 60% first for fewer image tokens and sharper tag detail
+    ///   - useGazeCrop: send the calibrated eye-level gaze crop first (same token cost, centered on where the user looks)
     /// - Returns: the parsed result (nil if the reply was not valid JSON) and the token usage
     func scan(image: UIImage, systemPrompt: String, apiKey: String,
-              visualHints: String? = nil, cropCenter: Bool = true) async throws -> (ThriftScanResult?, DirectClaudeClient.Usage) {
-        let prepared = cropCenter ? ImageTools.cropCenter(image, fraction: 0.60) : image
+              visualHints: String? = nil, useGazeCrop: Bool = true,
+              headRollDegrees: Double? = nil) async throws -> (ThriftScanResult?, DirectClaudeClient.Usage) {
+        let image = PrivacyImageProcessor.sanitizeForStorage(image)
+        let prepared = useGazeCrop
+            ? ImageTools.prepareEyeLevel(image, mode: .rack, headRollDegrees: headRollDegrees).cropped
+            : ImageTools.normalizedUp(image)
         guard let endpoint = Self.endpoint, let jpeg = Self.encode(prepared) else { throw ScanError.badResponse(0) }
         let (text, usage) = try await sendOnce(jpeg: jpeg, systemPrompt: systemPrompt, apiKey: apiKey,
                                                visualHints: visualHints, maxTokens: Self.maxTokens, endpoint: endpoint)
@@ -423,6 +461,8 @@ final class ThriftScanner: ObservableObject {
         let date: Date
         var evidence: PriceEvidence?
         var verdictReason: String?
+        var eyeLevelCapture: GazeCropResult?
+        var usedFullFrameFallback: Bool = false
     }
 
     @Published private(set) var isScanning = false
@@ -458,6 +498,8 @@ final class ThriftScanner: ObservableObject {
     var onCalendarCheck: (() -> Void)?
     var onClaudeUsage: ((DirectClaudeClient.Usage) -> Void)?
     var onDeviceSkip: (() -> Void)?
+    /// Reports every scan's prepared eye-level capture (used for Settings preview & Recent views strip)
+    var onScanPrepared: ((GazeCropResult, Bool) -> Void)?
 
     private var loop: Task<Void, Never>?
     private var startedAt = Date()
@@ -577,10 +619,13 @@ final class ThriftScanner: ObservableObject {
         let matcher = BrandMatcher(flags: current.flagBrands.map(\.name), skips: current.skipBrands.map(\.name))
         Task { [weak self] in
             guard let self else { return }
-            // 1. Free on-device Apple Vision OCR gate on the center 60% first
-            let centerCrop = ImageTools.cropCenter(image, fraction: 0.60)
+            let rollDegrees = self.detector.currentHeadRollDegrees()
+            let image = PrivacyImageProcessor.sanitizeForStorage(image)
+            let eyeLevel = ImageTools.prepareEyeLevel(image, mode: .rack, headRollDegrees: rollDegrees)
+            // 1. Free on-device Apple Vision OCR gate on the calibrated eye-level gaze window first
+            let gazeCrop = eyeLevel.cropped
             let (ocrHits, ocrTag) = await Task.detached(priority: .utility) {
-                let lines = TextSpotter.lines(in: centerCrop)
+                let lines = TextSpotter.lines(in: gazeCrop)
                 return (matcher.hits(in: lines), TagReader.inspect(lines: lines, profile: StyleProfile()))
             }.value
             guard self.isScanning else {
@@ -599,22 +644,28 @@ final class ThriftScanner: ObservableObject {
             self.lastActivityAt = Date()
             self.scanCount += 1
             self.onFrameSent?()
+            var usedFallback = false
+            var sentEyeLevel = eyeLevel
             do {
-                // 2. Send center 60% crop first (fewer image tokens, sharper tag detail)
+                // 2. Send eye-level gaze crop first (same token budget, centered on wearer's gaze)
                 let (cropResult, firstUsage) = try await self.client.scan(image: image, systemPrompt: prompt,
-                                                                          apiKey: key, cropCenter: true)
+                                                                          apiKey: key, useGazeCrop: true,
+                                                                          headRollDegrees: rollDegrees)
                 var result = cropResult
                 self.usage.add(firstUsage)
                 self.onClaudeUsage?(firstUsage)
 
-                // Fall back to full frame ONLY if the center crop found nothing
+                // Fall back to full frame ONLY if the gaze crop found nothing
                 let cropEmpty = result.map { !$0.hit && $0.item.isEmpty } ?? true
                 if self.isScanning, cropEmpty {
                     if let (fullResult, fullUsage) = try? await self.client.scan(image: image, systemPrompt: prompt,
-                                                                                 apiKey: key, cropCenter: false) {
+                                                                                 apiKey: key, useGazeCrop: false) {
                         self.usage.add(fullUsage)
                         self.onClaudeUsage?(fullUsage)
-                        if let fullResult { result = fullResult }
+                        if let fullResult {
+                            result = fullResult
+                            if fullResult.hit || !fullResult.item.isEmpty { usedFallback = true }
+                        }
                     }
                 }
 
@@ -625,16 +676,21 @@ final class ThriftScanner: ObservableObject {
                    let hints = await vision(image), !hints.isEmpty, self.isScanning {
                     if let (refined, extra) = try? await self.client.scan(image: image, systemPrompt: prompt,
                                                                           apiKey: key, visualHints: hints.promptHint,
-                                                                          cropCenter: true) {
+                                                                          useGazeCrop: true, headRollDegrees: rollDegrees) {
                         self.usage.add(extra)
                         self.onClaudeUsage?(extra)
-                        if let refined { result = refined }
+                        if let refined { result = refined; usedFallback = false }
                     }
                 }
                 self.busy = false
                 guard self.isScanning else { return }
+                if usedFallback {
+                    sentEyeLevel = GazeCropResult(originalOriented: ImageTools.normalizedUp(image), cropped: ImageTools.normalizedUp(image), normalizedBox: CGRect(x: 0, y: 0, width: 1, height: 1), wasClampedHard: false, rollAppliedDegrees: 0)
+                }
+                self.onScanPrepared?(sentEyeLevel, usedFallback)
                 if let result {
-                    await self.evaluate(result, photo: image, detectedSize: ocrTag.detectedSize ?? "",
+                    await self.evaluate(result, photo: eyeLevel.cropped, eyeLevelCapture: sentEyeLevel,
+                                        usedFallback: usedFallback, detectedSize: ocrTag.detectedSize ?? "",
                                         settings: current, marketplace: market)
                 }
                 self.checkCostLimit()
@@ -645,13 +701,14 @@ final class ThriftScanner: ObservableObject {
         }
     }
 
-    private func evaluate(_ rawResult: ThriftScanResult, photo: UIImage, detectedSize: String,
+    private func evaluate(_ rawResult: ThriftScanResult, photo: UIImage, eyeLevelCapture: GazeCropResult,
+                          usedFallback: Bool, detectedSize: String,
                           settings: ThriftSettings, marketplace: PriceMarketplace) async {
         var result = rawResult
         let liked = await matchLiked?(photo)
         let effectiveConfidence = liked != nil ? min(1.0, result.confidence + 0.12) : result.confidence
         let claudeRange = PriceVerdict.parseRange(result.resale)
-        var scan = Hit(result: result, photo: photo, date: Date())
+        var scan = Hit(result: result, photo: photo, date: Date(), eyeLevelCapture: eyeLevelCapture, usedFullFrameFallback: usedFallback)
         lastScan = scan
 
         guard (result.hit || liked != nil), effectiveConfidence >= minConfidence,
@@ -695,7 +752,8 @@ final class ThriftScanner: ObservableObject {
             item: result.item,
             likedHint: liked?.spokenHint
         )
-        scan = Hit(result: result, photo: photo, date: Date(), evidence: verdict.evidence, verdictReason: verdict.reason)
+        scan = Hit(result: result, photo: photo, date: Date(), evidence: verdict.evidence, verdictReason: verdict.reason,
+                   eyeLevelCapture: eyeLevelCapture, usedFullFrameFallback: usedFallback)
         announced[result.key] = Date()
         lastHit = scan
         lastScan = scan

@@ -34,6 +34,10 @@ final class RayBanManager: NSObject, ObservableObject, FrameSource {
     @Published private(set) var latestImage: UIImage?
     /// Non-published latest frame for live scanners – zero SwiftUI redraws when the screen is off/backgrounded
     private(set) var latestScanImage: UIImage?
+    /// Measured DAT video/photo pixel dimensions & orientation logged on first real glasses frame
+    @Published private(set) var measuredFrameGeometry: String = ""
+    private var loggedVideoFrameGeometry = false
+    private var loggedPhotoGeometry = false
     /// Updated from SwiftUI scenePhase: skips live preview UI work unless the app is actively in the foreground
     var isForeground: Bool = true {
         didSet {
@@ -91,6 +95,15 @@ final class RayBanManager: NSObject, ObservableObject, FrameSource {
     private let inputsTokens = ListenerTokenBag()
     private let deviceTokens = ListenerTokenBag()
     private var registrationTask: Task<Void, Never>?
+    private var deviceMonitorTask: Task<Void, Never>?
+    private var captureInProgress = false
+    @Published private(set) var lastCaptureFailure: GlassesCaptureFailure?
+
+    /// Query the SDK link independently of the streaming camera's standby state.
+    var glassesConnected: Bool {
+        Wearables.shared.devices.compactMap { Wearables.shared.deviceForIdentifier($0) }
+            .contains { $0.linkState == .connected }
+    }
     /// Camera start for a photo
     private var startTask: Task<Void, Never>?
     /// Session setup – concurrent callers wait for the same setup
@@ -127,13 +140,17 @@ final class RayBanManager: NSObject, ObservableObject, FrameSource {
     /// For photos only: according to Meta, `hvc1` also delivers with the iPhone locked (background) – `raw` only in the foreground.
     /// Medium resolution spares Bluetooth and battery; the photos themselves still arrive at 1440×1080.
     private let photoStreamConfig = StreamConfiguration(videoCodec: .hvc1, resolution: .medium, frameRate: 15)
+    /// Higher resolution (`.high`, 720×1280 in DAT 1.0.1) used ONLY for single-photo close-ups
+    /// (tags, authenticity, condition) where the gaze crop trims 40% of the frame.
+    private let closeUpPhotoStreamConfig = StreamConfiguration(videoCodec: .hvc1, resolution: .high, frameRate: 15)
     /// Live scan (On pause): 2 fps is the lowest Meta DAT rate that still detects pauses and saves major glasses battery
     private let lowPowerScanStreamConfig = StreamConfiguration(videoCodec: .hvc1, resolution: .medium, frameRate: 2)
     /// Live scan (Continuous): 7 fps keeps up with walking rack-to-rack
     private let continuousScanStreamConfig = StreamConfiguration(videoCodec: .hvc1, resolution: .medium, frameRate: 7)
     private var scanLowFrameRate = true
+    private var preferHighResCloseUp = false
     private var streamConfig: StreamConfiguration {
-        guard scanning else { return photoStreamConfig }
+        guard scanning else { return preferHighResCloseUp ? closeUpPhotoStreamConfig : photoStreamConfig }
         return scanLowFrameRate ? lowPowerScanStreamConfig : continuousScanStreamConfig
     }
     /// Receives video frames and head motion for the scanner (thread-safe, used from SDK threads)
@@ -201,6 +218,18 @@ final class RayBanManager: NSObject, ObservableObject, FrameSource {
             return
         }
         updateRegistration(wearables.registrationState)
+        deviceMonitorTask?.cancel()
+        deviceMonitorTask = Task { [weak self] in
+            while !Task.isCancelled {
+                guard let self else { return }
+                let connected = self.glassesConnected
+                if self.hasActiveDevice != connected {
+                    self.hasActiveDevice = connected
+                    CameraDiagnostics.shared.log("device link connected=\(connected)")
+                }
+                try? await Task.sleep(nanoseconds: 500_000_000)
+            }
+        }
         registrationTask?.cancel()
         registrationTask = Task { [weak self] in
             guard let stream = self?.wearables.registrationStateStream() else { return }
@@ -359,31 +388,69 @@ final class RayBanManager: NSObject, ObservableObject, FrameSource {
         try? deviceSession?.removeMotion()
     }
 
-    /// Trigger a photo directly on the glasses (sharper than a video frame). Starts the camera on
-    /// demand and switches it off again after a short grace period.
+    /// Active head roll (degrees) estimated from fresh glasses IMU gravity, or nil if unavailable/stale
+    func activeHeadRollDegrees() -> Double? {
+        scanTap.currentRollDegrees()
+    }
+
+    /// Trigger a higher-resolution close-up photo (`.high` stream resolution in DAT 1.0.1) for tags,
+    /// authenticity, and condition inspection. Keeps `.medium` for live 2/7 fps scanning.
+    func captureCloseUpPhoto() async -> Data? {
+        let result = await capturePhotoResult(highResolution: true)
+        return try? result.get()
+    }
+
     func capturePhoto() async -> Data? {
-        guard isArmed else { return nil }
-        if !isRunning {
-            guard await bringUpCamera() else {
-                scheduleIdleStop()
-                return nil
+        let result = await capturePhotoResult()
+        return try? result.get()
+    }
+
+    func capturePhotoResult(highResolution: Bool = false) async -> Result<Data, GlassesCaptureFailure> {
+        guard !captureInProgress else { return .failure(.unknown("Another capture is in progress.")) }
+        captureInProgress = true
+        defer { captureInProgress = false; preferHighResCloseUp = false; scheduleIdleStop() }
+        let began = Date()
+        var failure: GlassesCaptureFailure = .streamTimeout
+        for attempt in 0..<2 {
+            lastCaptureFailure = nil
+            CameraDiagnostics.shared.log("capture attempt=\(attempt + 1) armed=\(isArmed) paused=\(sessionPaused) hinges=\(String(describing: hingesOpen)) registered=\(isRegistered) linked=\(glassesConnected) stream=\(String(describing: camera?.stream.state))")
+            if !isArmed { try? start() }
+            preferHighResCloseUp = highResolution && !scanning
+            if highResolution && !scanning && camera != nil {
+                cancelPendingWork()
+                teardown(status: .connecting)
             }
-            try? await Task.sleep(nanoseconds: exposureSettleDelay)
+            if hingesOpen == false { failure = .hingesClosed }
+            else if await bringUpCamera() {
+                try? await Task.sleep(nanoseconds: exposureSettleDelay)
+                if let data = await takePhoto() {
+                    if Self.isNearlyBlack(data) { failure = .blackFrame }
+                    else if let image = UIImage(data: data) {
+                        CameraDiagnostics.shared.log("source=Glasses pixels=\(image.cgImage?.width ?? 0)x\(image.cgImage?.height ?? 0) orientation=\(image.imageOrientation.rawValue) captureSeconds=\(Date().timeIntervalSince(began))")
+                        return .success(data)
+                    } else { failure = .unknown("Invalid photo data.") }
+                } else { failure = .streamTimeout }
+            } else if sessionPaused { failure = .sessionPausedByMeta }
+            else if let reason = lastCaptureFailure { failure = reason }
+            else if case .error(let detail) = connectionStatus { failure = .unknown(detail) }
+            CameraDiagnostics.shared.log("capture failure=\(failure) rebuilding=\(attempt == 0)")
+            if attempt == 0 {
+                cancelPendingWork()
+                teardown(status: .connecting)
+            }
         }
-        idleStopTask?.cancel()
-        var photo = await takePhoto()
-        var attempt = 0
-        while let data = photo, Self.isNearlyBlack(data), attempt < blackPhotoRetries {
-            attempt += 1
-            print("[Glasses] Photo is black (\(data.count) bytes) – retry \(attempt)/\(blackPhotoRetries)")
-            try? await Task.sleep(nanoseconds: blackRetryDelay)
-            photo = await takePhoto()
-        }
-        scheduleIdleStop()
-        return photo
+        lastCaptureFailure = failure
+        return .failure(failure)
     }
 
     /// True if the JPEG is (almost) completely black. Undecodable data counts as not black.
+    nonisolated private static func applyOrientationOverride(_ image: UIImage) -> UIImage {
+        let selected = UserDefaults.standard.string(forKey: "JarvisCameraOrientation") ?? "SDK metadata"
+        let options: [String: UIImage.Orientation] = ["Up": .up, "Right": .right, "Down": .down, "Left": .left]
+        guard let orientation = options[selected], let cg = image.cgImage else { return image }
+        return UIImage(cgImage: cg, scale: image.scale, orientation: orientation)
+    }
+
     private static func isNearlyBlack(_ data: Data) -> Bool {
         guard let cgImage = UIImage(data: data)?.cgImage else { return false }
         let side = luminanceProbeSize
@@ -406,6 +473,7 @@ final class RayBanManager: NSObject, ObservableObject, FrameSource {
     /// Start the camera and wait for the stream. If it doesn't restart on the continuing session
     /// (Meta issue #260), the whole session is rebuilt once (with at least a 2 s pause).
     private func bringUpCamera() async -> Bool {
+        CameraDiagnostics.shared.log("bringUpCamera armed=\(isArmed) paused=\(sessionPaused) camera=\(camera != nil)")
         let reused = sessionHadCamera && deviceSession != nil
         prepareCapture()
         idleStopTask?.cancel() // don't switch off during startup
@@ -490,13 +558,17 @@ final class RayBanManager: NSObject, ObservableObject, FrameSource {
             return false
         }
         do {
-            if try await wearables.checkPermissionStatus(.camera) != .granted {
+            let permission = try await wearables.checkPermissionStatus(.camera)
+            CameraDiagnostics.shared.log("DAT camera permission=\(permission)")
+            if permission != .granted {
                 guard try await wearables.requestPermission(.camera) == .granted else {
+                    lastCaptureFailure = .permissionMissing
                     connectionStatus = .error("Camera permission denied – allow it in the Meta AI app")
                     return false
                 }
             }
         } catch {
+            lastCaptureFailure = .permissionMissing
             connectionStatus = .error("Camera permission not possible: \(error.localizedDescription)")
             return false
         }
@@ -656,13 +728,25 @@ final class RayBanManager: NSObject, ObservableObject, FrameSource {
         let isScanStream = scanning
         stream.videoFramePublisher.listen { [weak self, gate, scanTap] frame in
             // Conversion off the main thread, only the result goes to the UI
-            guard let image = frame.makeUIImage() else { return }
+            guard let rawImage = frame.makeUIImage() else { return }
+            let image = Self.applyOrientationOverride(rawImage)
             scanTap.frame(image)
             // During live scan we consume UIImage directly; skip redundant 1-second JPEG encoding
             let jpeg = isScanStream ? nil : gate.jpegIfDue(image)
             Task { @MainActor [weak self] in
                 guard let self, self.camera === cam else { return }
                 self.latestScanImage = image
+                if !self.loggedVideoFrameGeometry {
+                    self.loggedVideoFrameGeometry = true
+                    let pxW = image.cgImage?.width ?? Int(image.size.width)
+                    let pxH = image.cgImage?.height ?? Int(image.size.height)
+                    let info = "\(pxW)×\(pxH) orient=\(image.imageOrientation.rawValue)"
+                    self.measuredFrameGeometry = info
+                    CameraDiagnostics.shared.log("DAT video " + info)
+                    #if DEBUG
+                    print("[Calibration] First DAT video frame: \(info)")
+                    #endif
+                }
                 // Lower screen work: skip live preview updates unless the app is actively in the foreground
                 if self.isForeground {
                     self.latestImage = image
@@ -676,7 +760,20 @@ final class RayBanManager: NSObject, ObservableObject, FrameSource {
             let data = photo.data
             Task { @MainActor [weak self] in
                 guard let self, self.camera === cam else { return }
-                self.resolvePhoto(data)
+                if !self.loggedPhotoGeometry, let ui = UIImage(data: data) {
+                    self.loggedPhotoGeometry = true
+                    let pxW = ui.cgImage?.width ?? Int(ui.size.width)
+                    let pxH = ui.cgImage?.height ?? Int(ui.size.height)
+                    let info = "\(pxW)×\(pxH) orient=\(ui.imageOrientation.rawValue)"
+                    if self.measuredFrameGeometry.isEmpty { self.measuredFrameGeometry = info }
+                    #if DEBUG
+                    print("[Calibration] First DAT photo capture: \(info)")
+                    #endif
+                }
+                if let raw = UIImage(data: data) {
+                    let adjusted = Self.applyOrientationOverride(raw)
+                    self.resolvePhoto(ImageTools.normalizedUp(adjusted).jpegData(compressionQuality: 0.9))
+                } else { self.resolvePhoto(nil) }
             }
         }.store(in: streamTokens)
 
@@ -689,6 +786,7 @@ final class RayBanManager: NSObject, ObservableObject, FrameSource {
     }
 
     private func handle(state: StreamState) {
+        CameraDiagnostics.shared.log("DAT stream=\(state)")
         switch state {
         case .streaming:
             isRunning = true
@@ -1126,6 +1224,10 @@ final class ScanTap: @unchecked Sendable {
 
     func motion(gyro: SIMD3<Float>?, acceleration: SIMD3<Float>?) {
         current?.receiveMotion(gyro: gyro, acceleration: acceleration)
+    }
+
+    func currentRollDegrees() -> Double? {
+        current?.currentHeadRollDegrees()
     }
 }
 

@@ -368,7 +368,7 @@ final class GuideMeController: ObservableObject {
     }
 
     nonisolated static func dominantColor(of image: UIImage) -> (r: Double, g: Double, b: Double)? {
-        let crop = ImageTools.cropCenter(image, fraction: 0.50)
+        let crop = ImageTools.cropGaze(image, gaze: CameraCalibration.currentSnapshot().rackGaze, fraction: 0.50)
         return averageRGB(of: crop)
     }
 
