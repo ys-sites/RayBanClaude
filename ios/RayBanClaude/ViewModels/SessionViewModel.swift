@@ -1324,7 +1324,11 @@ final class SessionViewModel: ObservableObject {
                 // below (a silent frame grab, never a hardware photo). The
                 // "couldn't see clearly" message is only spoken if the phone
                 // cannot help either.
-                glassesFailureMessage = "I couldn't see clearly just now, sir."
+                // Report this attempt's real failure when the manager
+                // recorded one (e.g. the glasses are busy with another
+                // app); otherwise keep the gentle fallback message.
+                glassesFailureMessage = rayBanManager.lastCaptureFailure?.message
+                    ?? "I couldn't see clearly just now, sir."
                 transcript.append(TranscriptMessage(role: .system, text: "Silent capture: no fresh glasses frame"))
             } else {
                 // Explicit photo request: the hardware capture (shutter

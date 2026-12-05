@@ -124,6 +124,9 @@ final class RayBanManager: NSObject, ObservableObject, FrameSource {
     /// Session setup – concurrent callers wait for the same setup
     private var sessionTask: Task<DeviceSession?, Never>?
     private var sessionAttempt = 0
+    /// Permission check – concurrent callers share one check (see ensureAccess)
+    private var accessTask: Task<Bool, Never>?
+    private var accessAttempt = 0
     private var sessionRetryTask: Task<Void, Never>?
     private var inputsDrain: Task<Void, Never>?
     private var inputsAttachTask: Task<Void, Never>?
@@ -136,7 +139,7 @@ final class RayBanManager: NSObject, ObservableObject, FrameSource {
     private(set) var cameraPermissionLabel = "Unknown"
 
     var diagnosticReport: String {
-        "SDK=\(WearablesSupport.isConfigured ? "configured" : "unavailable"); registration=\(isRegistered ? "registered" : "unregistered"); detected=\(hasActiveDevice); link=\(glassesConnected ? "connected" : "disconnected"); permission=\(cameraPermissionLabel); session=\(deviceSession.map { String(describing: $0.state) } ?? "none"); stream=\(camera.map { String(describing: $0.stream.state) } ?? "none"); lastFailure=\(lastCaptureFailure.map { String(describing: $0) } ?? "none"); \(AudioSessionManager.shared.diagnosticReport)"
+        "SDK=\(WearablesSupport.isConfigured ? "configured" : "unavailable"); registration=\(isRegistered ? "registered" : "unregistered"); detected=\(hasActiveDevice); link=\(glassesConnected ? "connected" : "disconnected"); permission=\(cameraPermissionLabel); session=\(deviceSession.map { String(describing: $0.state) } ?? "none"); stream=\(camera.map { String(describing: $0.stream.state) } ?? "none"); status=\(connectionStatus.label); lastFailure=\(lastCaptureFailure.map { String(describing: $0) } ?? "none"); \(AudioSessionManager.shared.diagnosticReport)"
     }
     /// Glasses are selected as the image source and ready (camera only starts on demand)
     private var isArmed = false
@@ -190,6 +193,10 @@ final class RayBanManager: NSObject, ObservableObject, FrameSource {
     private let sessionGap: TimeInterval = 2
     private var lastTeardown: Date = .distantPast
     private let sessionStartTimeout: TimeInterval = 20
+    /// The Meta AI app releases its glasses session a few seconds after the
+    /// user leaves it; one retry after this pause lets a "session already
+    /// exists" failure turn into a working session instead of a dead photo.
+    private let sessionReleaseDelay: UInt64 = 3_000_000_000        // 3 s
     private let hfpSettleDelay: UInt64 = 2_000_000_000       // 2 s according to the Meta docs
     private let photoTimeout: UInt64 = 12_000_000_000         // 12 s
     /// How long the camera stays on after a photo (for quick follow-up questions), then it switches off
@@ -448,6 +455,10 @@ final class RayBanManager: NSObject, ObservableObject, FrameSource {
         guard !captureInProgress else { return nil }
         captureInProgress = true
         defer { captureInProgress = false; scheduleIdleStop() }
+        // A new attempt owns the failure record: without this, a stale
+        // failure from an earlier state (e.g. "missing permission" from
+        // before the grant) survives into this attempt's diagnostics.
+        lastCaptureFailure = nil
         if !isRunning {
             // Wake the camera through the stream only — bringUpCamera never
             // issues a photo request, so nothing audible happens.
@@ -578,6 +589,10 @@ final class RayBanManager: NSObject, ObservableObject, FrameSource {
         idleStopTask?.cancel() // don't switch off during startup
         if await waitForStreaming(timeout: reused ? cameraRestartTimeout : coldStartStreamTimeout) { return true }
         guard isArmed, !isRunning, !sessionPaused else { return false }
+        // The glasses are busy with another app: rebuilding hits the same
+        // wall — fail fast with the recorded reason instead of waiting out
+        // a second long cycle.
+        if lastCaptureFailure == .sessionInUse { return false }
         print("[Glasses] Camera does not restart on the running session – rebuilding session")
         startTask?.cancel()
         startTask = nil
@@ -660,7 +675,25 @@ final class RayBanManager: NSObject, ObservableObject, FrameSource {
     // MARK: - Flow
 
     /// SDK ready, glasses registered, camera permission granted? (Granting may open the Meta AI app once)
+    /// Concurrent callers share one check: `start()` and the session builder
+    /// both call this at once, and two simultaneous `requestPermission`
+    /// calls can make one throw a spurious "missing permission" — exactly
+    /// the contradiction in the 7:18 PM hardware report (permission read
+    /// as granted while the last failure said missing).
     private func ensureAccess() async -> Bool {
+        if let pending = accessTask { return await pending.value }
+        accessAttempt += 1
+        let attempt = accessAttempt
+        let task = Task { [weak self] () -> Bool in
+            let result = await self?.checkAccess() ?? false
+            if self?.accessAttempt == attempt { self?.accessTask = nil }
+            return result
+        }
+        accessTask = task
+        return await task.value
+    }
+
+    private func checkAccess() async -> Bool {
         guard WearablesSupport.isConfigured else {
             connectionStatus = .error("Meta SDK not available – restart the app")
             return false
@@ -683,7 +716,11 @@ final class RayBanManager: NSObject, ObservableObject, FrameSource {
                 }
             }
         } catch {
-            lastCaptureFailure = .permissionMissing
+            // The CHECK threw (glasses off/disconnected, or a raced request) —
+            // that is not a denial. Record it as its own failure and drop the
+            // label, so a stale "Granted" can never sit next to it again.
+            lastCaptureFailure = .permissionCheckFailed
+            cameraPermissionLabel = "Unknown"
             // The SDK error text is localized (it used to come back in German);
             // show a fixed English message and keep the raw error in diagnostics only.
             print("[Glasses] Camera permission check failed: \(error.localizedDescription)")
@@ -704,6 +741,8 @@ final class RayBanManager: NSObject, ObservableObject, FrameSource {
         if let session = deviceSession, sessionTask == nil {
             switch session.state {
             case .started:
+                // The session is up — any failure recorded before it is stale.
+                lastCaptureFailure = nil
                 return session
             case .paused:
                 connectionStatus = .error(Self.pausedMessage)
@@ -769,33 +808,56 @@ final class RayBanManager: NSObject, ObservableObject, FrameSource {
             return nil
         }
 
-        // 2. Device session
-        let session: DeviceSession
-        do {
-            // Named device, not AutoDeviceSelector: that one fills in asynchronously and is still
-            // empty right after the tap, which fails with noEligibleDevice (see Meta's BirdSpotter sample)
+        // 2. Device session. The Meta AI app may still hold the glasses
+        // session for a few seconds after the user leaves it — one delayed
+        // retry lets that release land instead of failing outright. Every
+        // failure here is recorded as this attempt's failure: it used to
+        // leave only `connectionStatus`, so the diagnostics kept showing an
+        // older failure and Claude could not tell why the session failed.
+        var session: DeviceSession?
+        for attempt in 0..<2 {
             guard let identifier = await pairedDeviceIdentifier() else {
                 connectionStatus = .error("No paired glasses found. Connect them in the Meta AI app, then \"Connect glasses via Meta AI\".")
+                lastCaptureFailure = .sessionFailed("No paired glasses found. Connect them in the Meta AI app, then try again.")
                 return nil
             }
-            session = try wearables.createSession(deviceSelector: SpecificDeviceSelector(device: identifier))
-        } catch {
-            connectionStatus = .error(describe(error))
-            return nil
+            do {
+                // Named device, not AutoDeviceSelector: that one fills in asynchronously and is still
+                // empty right after the tap, which fails with noEligibleDevice (see Meta's BirdSpotter sample)
+                let created = try wearables.createSession(deviceSelector: SpecificDeviceSelector(device: identifier))
+                deviceSession = created
+                // Subscribe before start() – publishers don't replay anything
+                created.statePublisher.listen { [weak self] state in
+                    Task { @MainActor [weak self] in self?.handle(sessionState: state, of: created) }
+                }.store(in: sessionTokens)
+                try created.start()
+                session = created
+                break
+            } catch {
+                if error == .sessionAlreadyExists, attempt == 0 {
+                    // The other app's session is still winding down; drop the
+                    // half-built session and try once more after a pause.
+                    sessionTokens.clear()
+                    deviceSession?.stop()
+                    deviceSession = nil
+                    CameraDiagnostics.shared.log("Glasses session busy (another app?) – retrying after release delay")
+                    try? await Task.sleep(nanoseconds: sessionReleaseDelay)
+                    guard !Task.isCancelled, isArmed else { return nil }
+                    continue
+                }
+                lastCaptureFailure = error == .sessionAlreadyExists
+                    ? .sessionInUse
+                    : .sessionFailed(describe(error))
+                connectionStatus = .error(describe(error))
+                if deviceSession != nil { teardown(status: .error(describe(error))) }
+                await handleUpdateRequirement(error)
+                return nil
+            }
         }
-        deviceSession = session
-        // Subscribe before start() – publishers don't replay anything
-        session.statePublisher.listen { [weak self] state in
-            Task { @MainActor [weak self] in self?.handle(sessionState: state, of: session) }
-        }.store(in: sessionTokens)
-        do {
-            try session.start()
-        } catch {
-            teardown(status: .error(describe(error)))
-            await handleUpdateRequirement(error)
-            return nil
-        }
+        guard let session else { return nil }
         guard await waitUntilStarted(session), deviceSession === session else {
+            if Task.isCancelled { return nil }
+            lastCaptureFailure = .sessionFailed("Meta device session did not reach started state before the deadline.")
             if deviceSession === session {
                 teardown(status: .error("Meta device session did not reach started state before the deadline."))
             }
@@ -806,6 +868,9 @@ final class RayBanManager: NSObject, ObservableObject, FrameSource {
 
         // 3. Gestures – independent of the photo, which may already be waiting
         if gesturesEnabled { scheduleInputsAttach(to: session, waitForDevice: true) }
+        // A session is up: any failure recorded before it (e.g. a stale
+        // "missing permission" from before the grant) is no longer current.
+        lastCaptureFailure = nil
         return session
     }
 
