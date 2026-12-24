@@ -214,6 +214,8 @@ private struct HomeActions: View {
 extension String {
     /// "Link your glasses" → "link your glasses"
     var lowercasedFirst: String { self.prefix(1).lowercased() + self.dropFirst() }
+    /// "beige trench coat" → "Beige trench coat"
+    var capitalizedFirst: String { self.prefix(1).uppercased() + self.dropFirst() }
 }
 
 /// What the camera sees while Jarvis scans, with a stop button
@@ -249,15 +251,21 @@ struct LivePicture: View {
     @ObservedObject var viewModel: SessionViewModel
     @Environment(\.scenePhase) private var scenePhase
 
+    /// As an overlay, so that a wide picture never widens the page
     var body: some View {
+        Color.hudViewfinder.overlay { picture }.clipped()
+    }
+
+    @ViewBuilder
+    private var picture: some View {
         if DemoMode.isActive {
             DemoSceneView()
-        } else if scenePhase != .active {
-            Color.hudViewfinder
-        } else if viewModel.activeFrameSource == .iPhone {
-            CameraPreviewView(session: viewModel.cameraManager.captureSession).background(Color.hudViewfinder)
-        } else {
-            GlassesPicture(glasses: viewModel.rayBanManager)
+        } else if scenePhase == .active {
+            if viewModel.activeFrameSource == .iPhone {
+                CameraPreviewView(session: viewModel.cameraManager.captureSession)
+            } else {
+                GlassesPicture(glasses: viewModel.rayBanManager)
+            }
         }
     }
 }

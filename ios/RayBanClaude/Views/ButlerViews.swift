@@ -232,7 +232,7 @@ struct UnifiedItemDetailView: View {
             }
 
             Section("Details") {
-                Text(item.title)
+                Text(item.title.capitalizedFirst)
                     .font(.hudDisplay(22))
                 LabeledContent("Status", value: item.status.label)
                 if !item.size.isEmpty { LabeledContent("Size", value: item.size) }

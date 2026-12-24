@@ -130,7 +130,7 @@ struct FindCard: View {
     var body: some View {
         VStack(alignment: .leading, spacing: 8) {
             FindPhoto(image: photo).frame(height: 150)
-            Text(item.title)
+            Text(item.title.capitalizedFirst)
                 .font(.hudDisplay(16, weight: .semibold))
                 .foregroundStyle(Color.hudInk)
                 .lineLimit(2)
@@ -138,7 +138,7 @@ struct FindCard: View {
             if !price.isEmpty {
                 Text(price).font(.footnote).foregroundStyle(Color.hudMuted).lineLimit(1)
             }
-            TintTag(text: item.status.label)
+            TintTag(text: item.status == .shortlisted ? "Saved" : item.status.label)
         }
         .card(padding: 10)
         .accessibilityElement(children: .combine)

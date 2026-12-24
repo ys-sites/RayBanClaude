@@ -377,6 +377,9 @@ final class SessionViewModel: ObservableObject {
             .removeDuplicates()
             .dropFirst()
             .filter { $0 }
+            // @Published reports the new value before it is stored – look only afterwards,
+            // otherwise the app picks the iPhone camera right after linking the glasses
+            .receive(on: DispatchQueue.main)
             .sink { [weak self] _ in self?.refreshCameraSource() }
             .store(in: &cancellables)
 
