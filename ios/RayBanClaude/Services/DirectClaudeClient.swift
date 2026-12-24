@@ -525,7 +525,7 @@ enum DirectError: LocalizedError {
 
     var errorDescription: String? {
         switch self {
-        case .missingKey: return "The Anthropic API key is missing for direct mode (Settings → Without PC)"
+        case .missingKey: return "Add your Claude key in Settings first"
         case .invalidKey: return "Invalid API key – check it in Settings"
         case .rateLimited: return "Too many requests – wait a moment"
         case .overloaded: return "Claude is currently overloaded – try again in a moment"

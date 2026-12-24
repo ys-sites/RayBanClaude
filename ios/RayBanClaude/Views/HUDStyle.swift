@@ -1,12 +1,12 @@
 import SwiftUI
 import UIKit
 
-// Tailored Shop Design System (Upgrade 10 — replaces the sci-fi neon HUD).
-// Adaptive warm dark/light palette, single Antique Brass accent, New York serif display + SF Pro body,
-// flat hairline surfaces, zero glows, zero idle animations.
+// Design tokens: soft pink-to-lavender ground, one burgundy accent, white cards, Outfit headings, SF Pro body.
+// The names (hudCyan …) are historical; every screen uses them, so changing a value here changes the whole app.
+// Reusable building blocks (pills, cards, hero) live in Kit.swift.
 
 extension Color {
-    /// Color from a 24-bit value like 0xB89352
+    /// Color from a 24-bit value like 0x6D1229
     init(rgb: UInt32, opacity: Double = 1) {
         self.init(
             red: Double((rgb >> 16) & 0xFF) / 255.0,
@@ -16,7 +16,7 @@ extension Color {
         )
     }
 
-    /// Adaptive color for Dark Mode (warm lacquer) and Light Mode (warm off-white)
+    /// Adaptive color for Dark Mode and Light Mode (the app itself always runs light)
     static func tailored(dark: UInt32, light: UInt32, opacity: Double = 1) -> Color {
         Color(uiColor: UIColor { traits in
             let hex = traits.userInterfaceStyle == .dark ? dark : light
@@ -29,32 +29,37 @@ extension Color {
         })
     }
 
-    /// Warm near-black (dark) / warm cream off-white (light)
-    static let hudBackground = Color.tailored(dark: 0x0D0C0A, light: 0xFBF6EE)
-    /// Elevated flat card surface
-    static let hudSurface = Color.tailored(dark: 0x171512, light: 0xFFFDF8)
-    /// Subtle translucent card panel (flat, no neon tint)
-    static let hudPanel = Color.tailored(dark: 0x171512, light: 0xFFFDF8, opacity: 0.94)
-    /// Single primary accent: Antique Brass (used sparingly, max 2x per screen)
-    static let hudCyan = Color.tailored(dark: 0xB89352, light: 0x9B7436)
-    /// Secondary warm brass alias (kept for source compatibility)
-    static let hudGold = Color.tailored(dark: 0xB89352, light: 0x9B7436)
+    /// Page ground
+    static let hudBackground = Color.tailored(dark: 0x140D12, light: 0xFDF8F9)
+    /// Card surface
+    static let hudSurface = Color.tailored(dark: 0x1E151B, light: 0xFFFFFF)
+    static let hudPanel = Color.tailored(dark: 0x1E151B, light: 0xFFFFFF, opacity: 0.96)
+    /// Pale pink fill for tags, selected rows and placeholders
+    static let hudTint = Color.tailored(dark: 0x2F1C25, light: 0xFBEDF1)
+    /// Top and end of the hero wash
+    static let hudHeroPink = Color.tailored(dark: 0x2A131C, light: 0xFDE4EA)
+    static let hudHeroLavender = Color.tailored(dark: 0x271B3A, light: 0xD9C4FB)
+    /// Primary accent: burgundy
+    static let hudCyan = Color.tailored(dark: 0xE58AA2, light: 0x6D1229)
+    /// Lighter burgundy for secondary emphasis
+    static let hudGold = Color.tailored(dark: 0xE9A0B4, light: 0x912338)
+    /// Text and icons on the accent color
+    static let hudOnAccent = Color.tailored(dark: 0x2A0610, light: 0xFFFFFF)
     /// Hairline borders
-    static let hudLine = Color.tailored(dark: 0x2B261F, light: 0xDED2C3)
-    static let hudLineStrong = Color.tailored(dark: 0x433B30, light: 0xC6B7A5)
+    static let hudLine = Color.tailored(dark: 0x33242C, light: 0xF0DDE4)
+    static let hudLineStrong = Color.tailored(dark: 0x4A3540, light: 0xE0CAD3)
     /// Ink & secondary text
-    static let hudInk = Color.tailored(dark: 0xF7F1E5, light: 0x201914)
-    static let hudMuted = Color.tailored(dark: 0x9E9382, light: 0x6F6358)
-    /// Semantic colors ONLY for real states (grab it / connected, maybe / warning, error / skip)
-    static let hudOK = Color.tailored(dark: 0x5FA36A, light: 0x3D7A48)
-    static let hudWarn = Color.tailored(dark: 0xD4A24C, light: 0xB07020)
-    static let hudBad = Color.tailored(dark: 0xD45B54, light: 0xB33A3A)
-    /// Subtle border/ring aliases (no neon glow)
+    static let hudInk = Color.tailored(dark: 0xF8EFF3, light: 0x171322)
+    static let hudMuted = Color.tailored(dark: 0xA99DAF, light: 0x6A5F73)
+    /// Semantic colors ONLY for real states (dark enough to be read as text on white)
+    static let hudOK = Color.tailored(dark: 0x34D399, light: 0x047857)
+    static let hudWarn = Color.tailored(dark: 0xFBBF24, light: 0xB45309)
+    static let hudBad = Color.tailored(dark: 0xFB7185, light: 0xE11D48)
     static let hudGlow = Color.clear
-    static let hudRing = Color.tailored(dark: 0x433B30, light: 0xC6B7A5, opacity: 0.45)
-    static let hudRingStrong = Color.tailored(dark: 0xB89352, light: 0x9B7436, opacity: 0.7)
+    static let hudRing = Color.tailored(dark: 0x4A3540, light: 0xE0CAD3, opacity: 0.6)
+    static let hudRingStrong = Color.tailored(dark: 0xE58AA2, light: 0x6D1229, opacity: 0.7)
     static let hudGrid = Color.clear
-    static let hudViewfinder = Color.tailored(dark: 0x1A1714, light: 0xEFE6D8)
+    static let hudViewfinder = Color.tailored(dark: 0x2A1B23, light: 0xF7E6EC)
 }
 
 extension Font {
@@ -63,9 +68,15 @@ extension Font {
         .system(size: size, weight: weight, design: .default)
     }
 
-    /// Apple New York serif for display moments (item names, Jarvis's spoken line, trip titles)
-    static func hudDisplay(_ size: CGFloat, weight: Font.Weight = .medium) -> Font {
-        .system(size: size, weight: weight, design: .serif)
+    /// Outfit for headings, item names and numbers that matter (scales with Dynamic Type)
+    static func hudDisplay(_ size: CGFloat, weight: Font.Weight = .semibold) -> Font {
+        let face: String
+        switch weight {
+        case .bold, .heavy, .black: face = "Outfit-Bold"
+        case .semibold: face = "Outfit-SemiBold"
+        default: face = "Outfit-Medium"
+        }
+        return .custom(face, size: size)
     }
 
     /// Tabular figures for small prices and counters
@@ -76,7 +87,8 @@ extension Font {
 
 /// Consistent calm corner radius and 1 px hairline
 enum HUDMetrics {
-    static let radius: CGFloat = 12
+    static let radius: CGFloat = 16
+    static let cardRadius: CGFloat = 22
     static let hairline: CGFloat = 1
 }
 
@@ -93,6 +105,7 @@ struct HUDPanelModifier: ViewModifier {
         content
             .background(Color.hudPanel, in: shape)
             .overlay(shape.strokeBorder(border, lineWidth: HUDMetrics.hairline))
+            .shadow(color: Color.hudCyan.opacity(0.05), radius: 6, y: 2)
     }
 }
 
@@ -101,7 +114,7 @@ extension View {
         modifier(HUDPanelModifier(border: border, glow: glow, accent: accent, tint: tint))
     }
 
-    /// Deliberate no-op: glow effects removed in Tailor Shop redesign (anti-AI-slop)
+    /// Deliberate no-op: the design has no glows (kept because many views call it)
     func hudGlow(_ color: Color = .hudCyan, radius: CGFloat = 0) -> some View {
         self
     }
@@ -117,36 +130,6 @@ extension View {
     func hudSection() -> some View {
         listRowBackground(Color.hudSurface)
             .listRowSeparatorTint(.hudLine)
-    }
-}
-
-/// Kept minimal for viewfinder corner alignment in DemoMode (no glow)
-struct HUDCorners: Shape {
-    var length: CGFloat = 10
-
-    func path(in rect: CGRect) -> Path {
-        var path = Path()
-        let corners: [(CGPoint, CGFloat, CGFloat)] = [
-            (CGPoint(x: rect.minX, y: rect.minY), 1, 1),
-            (CGPoint(x: rect.maxX, y: rect.minY), -1, 1),
-            (CGPoint(x: rect.minX, y: rect.maxY), 1, -1),
-            (CGPoint(x: rect.maxX, y: rect.maxY), -1, -1),
-        ]
-        for (point, dx, dy) in corners {
-            path.move(to: CGPoint(x: point.x + dx * length, y: point.y))
-            path.addLine(to: point)
-            path.addLine(to: CGPoint(x: point.x, y: point.y + dy * length))
-        }
-        return path
-    }
-}
-
-/// Pure flat warm backdrop (decorative sci-fi grid & radial glow removed)
-struct HUDBackdrop: View {
-    var spacing: CGFloat = 40
-
-    var body: some View {
-        Color.hudBackground.allowsHitTesting(false)
     }
 }
 
@@ -195,40 +178,31 @@ struct HUDButtonStyle: ButtonStyle {
     var filled = false
 
     func makeBody(configuration: Configuration) -> some View {
-        let shape = RoundedRectangle(cornerRadius: HUDMetrics.radius, style: .continuous)
         configuration.label
-            .font(.subheadline.weight(.medium))
-            .foregroundStyle(filled ? Color.hudBackground : color)
-            .padding(.horizontal, 14)
-            .padding(.vertical, 10)
-            .background(filled ? color : Color.hudSurface, in: shape)
-            .overlay(shape.strokeBorder(filled ? color : Color.hudLineStrong, lineWidth: HUDMetrics.hairline))
-            .opacity(configuration.isPressed ? 0.78 : 1)
+            .font(.subheadline.weight(.semibold))
+            .foregroundStyle(filled ? Color.hudOnAccent : color)
+            .padding(.horizontal, 18)
+            .padding(.vertical, 11)
+            .background(filled ? color : Color.hudSurface, in: Capsule())
+            .overlay(Capsule().strokeBorder(filled ? color : Color.hudLineStrong, lineWidth: HUDMetrics.hairline))
+            .opacity(configuration.isPressed ? 0.8 : 1)
     }
 }
 
-// MARK: - Removed Idle Animations
-
-/// Intentionally empty: rotating sci-fi reactor rings removed per animation discipline (no idle motion).
-struct ReactorRings: View {
-    let diameter: CGFloat
-    var body: some View { EmptyView() }
-}
-
-// MARK: - Navigation Bar Appearance (New York serif large titles, SF Pro inline, zero glow)
+// MARK: - Navigation Bar Appearance
 
 @MainActor
 enum HUDAppearance {
     static func apply() {
-        let serifDescriptor = UIFontDescriptor.preferredFontDescriptor(withTextStyle: .largeTitle).withDesign(.serif)
-        let largeTitleFont = serifDescriptor.map { UIFont(descriptor: $0, size: 32) } ?? UIFont.systemFont(ofSize: 32, weight: .medium)
+        let largeTitleFont = UIFont(name: "Outfit-Bold", size: 32) ?? UIFont.systemFont(ofSize: 32, weight: .bold)
+        let titleFont = UIFont(name: "Outfit-SemiBold", size: 18) ?? UIFont.systemFont(ofSize: 17, weight: .semibold)
         let bar = UINavigationBar.appearance()
         bar.largeTitleTextAttributes = [
             .font: largeTitleFont,
             .foregroundColor: UIColor(Color.hudInk),
         ]
         bar.titleTextAttributes = [
-            .font: UIFont.systemFont(ofSize: 17, weight: .semibold),
+            .font: titleFont,
             .foregroundColor: UIColor(Color.hudInk),
         ]
     }

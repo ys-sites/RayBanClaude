@@ -50,7 +50,7 @@ struct ClosetListView: View {
 
             if store.items.isEmpty {
                 Section {
-                    Text("Your closet is empty so far. Add a few staple jackets, knits, trousers, and shoes — or import your generated style profile in Settings → Style profile.")
+                    Text("Your closet is empty so far. Add a few staple jackets, knits, trousers, and shoes — or import your generated style profile in Settings, Advanced, Style and closet.")
                         .font(.callout)
                         .foregroundStyle(Color.hudMuted)
                 }

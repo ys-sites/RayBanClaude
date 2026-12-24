@@ -134,6 +134,9 @@ final class UnifiedItemStore: ObservableObject {
         return items.first
     }
 
+    /// Sample items for screenshots (`-demo`), not saved
+    func loadDemo(_ samples: [UnifiedItem]) { items = samples }
+
     // MARK: - Upsert & De-duplicate
 
     /// Inserts or merges a physical item so seeing the same jacket multiple times in a trip stays ONE record.
@@ -161,7 +164,11 @@ final class UnifiedItemStore: ObservableObject {
             if !incoming.inspectedViews.isEmpty { existing.inspectedViews = Array(Set(existing.inspectedViews + incoming.inspectedViews)) }
             if !incoming.location.isEmpty { existing.location = incoming.location }
             if let yaw = incoming.seenYaw { existing.seenYaw = yaw }
-            if incoming.status != .seen { existing.status = incoming.status }
+            // Spotting something again must not take it out of the basket or closet
+            let alreadyChosen: Set<ItemStatus> = [.shortlisted, .inBasket, .bought, .inCloset]
+            if incoming.status != .seen, !(incoming.status == .flagged && alreadyChosen.contains(existing.status)) {
+                existing.status = incoming.status
+            }
             if incoming.liked { existing.liked = true }
             if incoming.rejected { existing.rejected = true; existing.rejectionReason = incoming.rejectionReason }
             if let draft = incoming.listingDraft { existing.listingDraft = draft }

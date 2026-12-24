@@ -288,7 +288,7 @@ enum ClaudeOneShot {
         let status = (response as? HTTPURLResponse)?.statusCode ?? 0
         guard status == 200, let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else {
             print("[Stylist] HTTP \(status): \(String(data: data, encoding: .utf8)?.prefix(300) ?? "")")
-            throw RequestError.badResponse(status)
+            throw RequestError.badResponse(ScanProblem.status(status, body: data))
         }
         var usage = DirectClaudeClient.Usage()
         usage.add(json["usage"] as? [String: Any])
@@ -831,20 +831,37 @@ enum StylistCommand: Equatable {
 /// it can mention good items the user walked past.
 @MainActor
 final class StylistScanner: ObservableObject {
-    enum StopReason {
+    enum StopReason: Equatable {
         case user, timeLimit, costLimit, idleTimeout, glassesFolded, glassesOff, cameraUnavailable, modeChanged, phoneTooHot
+        case problem(ScanProblem)
 
         var note: String {
             switch self {
             case .user: return "Stylist scan off"
             case .timeLimit: return "Stylist scan off – 30 minutes are up"
             case .costLimit: return "Stylist scan off – session cost limit reached"
-            case .idleTimeout: return "Stylist scan paused – camera released after 60 s without a scan or question"
+            case .idleTimeout: return "Stylist scan paused – camera released after five quiet minutes"
             case .glassesFolded: return "Stylist scan off – glasses folded"
             case .glassesOff: return "Stylist scan off – glasses taken off"
             case .cameraUnavailable: return "Stylist scan off – glasses camera not available (disconnected or too warm?)"
             case .modeChanged: return "Stylist scan off – switched to another mode"
             case .phoneTooHot: return "Stylist scan off – the iPhone is too hot"
+            case .problem(let problem): return "Stylist scan off – \(problem == .badKey ? "Claude did not accept the API key" : "the Claude account has no credit left")"
+            }
+        }
+
+        /// Spoken when the scan ends, with the reason if it wasn't the user's own choice
+        var spoken: String {
+            switch self {
+            case .user, .modeChanged: return "Stylist off."
+            case .timeLimit: return "We've been at it for half an hour, sir, so I'm resting the camera."
+            case .costLimit: return "We've reached the spending limit for this trip, sir. Stylist off."
+            case .idleTimeout: return "Nothing new for five minutes, sir, so I'm resting the camera."
+            case .glassesFolded: return "Glasses folded. Stylist off."
+            case .glassesOff: return "Glasses off. Stylist off."
+            case .cameraUnavailable: return "I've lost the glasses camera, sir. Say start stylist to try again."
+            case .phoneTooHot: return "The iPhone is too hot, sir, so I've stopped looking."
+            case .problem(let problem): return problem.spoken
             }
         }
     }
@@ -958,6 +975,9 @@ final class StylistScanner: ObservableObject {
     private var sequence = 0
     private var ocrBusy = false
     private var lastOCRAt: TimeInterval = 0
+    /// Scanning goes on, but the user should know (offline, Claude busy)
+    var onProblem: ((ScanProblem) -> Void)?
+    private var problems = ScanProblemTracker()
     private var pendingTextTrigger = false
     private var recentTextHits: [String: Date] = [:]
     private var latestTagInsights: TagInsights?
@@ -972,8 +992,8 @@ final class StylistScanner: ObservableObject {
 
     private let tickInterval: UInt64 = 200_000_000          // 0.2 s
     private let maxDuration: TimeInterval = 30 * 60
-    /// Release the glasses camera stream after 60 s without a scan or question to save battery
-    private let idleReleaseWindow: TimeInterval = 60
+    /// Release the glasses camera after five minutes without a new item or question to save battery
+    private let idleReleaseWindow: TimeInterval = 5 * 60
     /// Drop continuous mode back to On pause after 10 minutes without a hit
     private let continuousNoHitWindow: TimeInterval = 10 * 60
     private let continuousGap: TimeInterval = 1.0
@@ -1033,6 +1053,7 @@ final class StylistScanner: ObservableObject {
         recentTextHits = [:]
         pendingTextTrigger = false
         cameraMissingSince = nil
+        problems = ScanProblemTracker()
         effectiveSpeed = settings().scanSpeed
         fallbackNote = nil
         profileDirty = false
@@ -1268,7 +1289,11 @@ final class StylistScanner: ObservableObject {
             guard let self else { return }
             let rollDegrees = self.detector.currentHeadRollDegrees()
             // Privacy: fail safely – skip this tick when the frame cannot be privacy-checked
-            guard let image = PrivacyImageProcessor.sanitizeForStorageOrNil(image) else { return }
+            guard let image = PrivacyImageProcessor.sanitizeForStorageOrNil(image) else {
+                self.inFlight -= 1
+                CameraDiagnostics.shared.log("Stylist frame skipped: privacy check failed")
+                return
+            }
             let eyeLevel = ImageTools.prepareEyeLevel(image, mode: .rack, headRollDegrees: rollDegrees)
             // 1. Free on-device Apple Vision OCR gate on the calibrated eye-level gaze window first
             let gazeCrop = eyeLevel.cropped
@@ -1315,6 +1340,7 @@ final class StylistScanner: ObservableObject {
                 var items = cropItems
                 self.usage.add(firstUsage)
                 self.onClaudeUsage?(firstUsage)
+                self.problems.succeeded()
 
                 // Fall back to full frame ONLY if the gaze crop found nothing
                 if allowFullFrameFallback, self.isScanning, (items == nil || items?.isEmpty == true) {
@@ -1360,7 +1386,10 @@ final class StylistScanner: ObservableObject {
                 self.checkCostLimit()
             } catch {
                 self.inFlight -= 1
-                print("[Stylist] Scan failed: \(error)")
+                CameraDiagnostics.shared.log("Stylist scan failed: \(error)")
+                guard self.isScanning, let problem = ScanProblem(error: error),
+                      let report = self.problems.failed(problem) else { return }
+                if report.isFatal { self.stop(.problem(report)) } else { self.onProblem?(report) }
             }
         }
     }

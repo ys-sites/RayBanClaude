@@ -5,11 +5,11 @@ import UIKit
 import MWDATCore
 
 enum SessionState: String {
-    case disconnected = "Offline"
-    case idle = "Ready, sir."
-    case standby = "Standby"
-    case listening = "Listening, sir."
-    case thinking = "Thinking, sir."
+    case disconnected = "Not connected to Claude"
+    case idle = "Ready"
+    case standby = "Say “Hey Jarvis”"
+    case listening = "Listening"
+    case thinking = "Thinking"
     case speaking = "Speaking"
 }
 
@@ -48,7 +48,7 @@ final class SessionViewModel: ObservableObject {
         didSet {
             guard config != oldValue else { return }
             applyConfig()
-            config.save()
+            if !DemoMode.isActive { config.save() }
             if config.wakeWordEnabled != oldValue.wakeWordEnabled, state == .idle || state == .standby { goIdle() }
             if config.memoryEnabled != oldValue.memoryEnabled { syncMemory() }
         }
@@ -117,6 +117,20 @@ final class SessionViewModel: ObservableObject {
     let chatCaptureStore = ChatCaptureStore()
     /// Triggered by voice ("Hey Jarvis, calibrate") or viewer ("Wrong spot? Recalibrate")
     @Published var showCalibrationSheet = false
+    /// The guided glasses page is open
+    @Published var showSetup = false
+    /// Microphone and speech recognition allowed
+    @Published private(set) var micAllowed = SpeechManager.isAuthorized
+    /// The camera is waking up for a thrift scan
+    @Published private(set) var isStartingScan = false
+    /// Finds of the running (or last) thrift scan, newest first
+    @Published private(set) var spottedFinds: [SpottedFind] = []
+    private let maxSpottedFinds = 20
+    private var pendingFinds = PendingFinds()
+    /// The hint how it works is only spoken once per app start
+    private var explainedThriftMode = false
+    /// If the glasses need longer than this to wake up, say so
+    private let slowStartNotice: UInt64 = 5_000_000_000        // 5 s
     /// Priority remark queue: 1 grab-it > 2 walked-past > 3 vibe > 4 info
     private var remarkQueue = RemarkPriorityQueue()
     /// Resolves "the other one", "further left", "the green one" against the last scan list
@@ -251,28 +265,45 @@ final class SessionViewModel: ObservableObject {
         }
     }
 
-    /// Sample conversation for screenshots (`-demo`): nothing is started or sent
+    /// Sample data for screenshots (`-demo`): nothing is started or sent
     private func loadDemo() {
         activeFrameSource = .rayBan
         isConnected = true
-        frameSourceStatus = .connected
-        modeManager.setActiveMode(VisionMode.hvac)
+        micAllowed = true
+        config.anthropicAPIKey = "sk-ant-demo-demo-demo-demo"
+        rayBanManager.loadDemo(linked: !DemoMode.showSetup)
+        UserDefaults.standard.set(!DemoMode.showSetup, forKey: GlassesSetupView.pictureSeenKey)
+        showSetup = DemoMode.showSetup
+        let line = "Hey sir, I spotted this heavyweight brown work jacket. The faded canvas would suit you."
+        let jacket = UnifiedItem(brand: "Carhartt", itemType: "work jacket", colors: ["brown"], tagPrice: 25,
+                                 resaleText: "about $70–110", status: .flagged)
+        let knit = UnifiedItem(brand: "", itemType: "cable knit sweater", colors: ["cream"], status: .shortlisted)
+        unifiedStore.loadDemo([
+            jacket, knit,
+            UnifiedItem(brand: "Levi's", itemType: "501 jeans", colors: ["indigo"], resaleText: "about $45–60", status: .inBasket),
+            UnifiedItem(brand: "Burberry", itemType: "trench coat", colors: ["beige"], resaleText: "about $180–260", status: .bought),
+        ])
         transcript = [
-            TranscriptMessage(role: .user, text: "How old is the boiler and what does F28 mean?"),
-            TranscriptMessage(role: .assistant, text: "A Thermavia CondensPro 24 from 2014, so a good twelve years old. F28 means: ignition failed – first check whether the gas valve is open."),
-            TranscriptMessage(role: .user, text: "Set a timer for ten minutes for the pasta."),
-            TranscriptMessage(role: .system, text: "📱 Timer \"Pasta\" set for 10 min"),
-            TranscriptMessage(role: .assistant, text: "On it – I'll let you know in ten minutes."),
+            TranscriptMessage(role: .user, text: "Start thrifting"),
+            TranscriptMessage(role: .assistant, text: "Thrift mode on, sir. Just look around, I'll speak up when I see something good."),
+            TranscriptMessage(role: .assistant, text: line),
+            TranscriptMessage(role: .user, text: "Does it go with my grey trousers?"),
+            TranscriptMessage(role: .assistant, text: "Very well, sir. Keep the shirt plain and let the jacket do the talking."),
         ]
-        var confirmation: ActionConfirmation?
-        if DemoMode.showConfirmation {
-            transcript.append(TranscriptMessage(role: .user, text: "Call Mom."))
-            transcript.append(TranscriptMessage(role: .system, text: "📱 Follow-up on the iPhone: call Mom (mobile)"))
-            confirmation = ActionConfirmation(kind: .call, title: "Call Mom?",
-                                              options: [.init(label: "Mom (mobile)", value: "+490000000000")])
+        if DemoMode.showScan {
+            thriftScanner.loadDemo(scans: 12)
+            spottedFinds = [
+                SpottedFind(id: UUID(), itemId: jacket.id, title: "Carhartt work jacket", line: line, price: "about $70–110", image: nil, date: Date()),
+                SpottedFind(id: UUID(), itemId: knit.id, title: "Cable knit sweater",
+                            line: "Hey sir, have a look at this cream cable knit. Lovely texture.", price: "", image: nil, date: Date()),
+            ]
         }
-        phoneActions.showDemo(timerLabel: "Pasta", seconds: 9 * 60 + 41, confirmation: confirmation)
-        memory.loadDemo(["Daughter is named Mia, birthday on May 3", "Drinks espresso without sugar", "Works as a heating engineer"])
+        if DemoMode.showConfirmation {
+            transcript.append(TranscriptMessage(role: .user, text: "Call Mom"))
+            phoneActions.showDemo(timerLabel: "Parking", seconds: 9 * 60 + 41,
+                                  confirmation: ActionConfirmation(kind: .call, title: "Call Mom?",
+                                                                   options: [.init(label: "Mom (mobile)", value: "+490000000000")]))
+        }
         state = .standby
     }
 
@@ -597,7 +628,7 @@ final class SessionViewModel: ObservableObject {
     /// Resting state without active recording: with wake word "Say Hey Claude", otherwise "Ready"
     private var restingState: SessionState {
         guard canTalk else { return .disconnected }
-        return config.wakeWordEnabled ? .standby : .idle
+        return config.wakeWordEnabled && micAllowed ? .standby : .idle
     }
 
     /// Back to the resting state – with the wake word on, listening stays armed
@@ -616,7 +647,7 @@ final class SessionViewModel: ObservableObject {
             sleepGlassesAudio()
             return
         }
-        if canTalk && config.wakeWordEnabled {
+        if canTalk && config.wakeWordEnabled && micAllowed {
             speechManager.enterStandby()
             scheduleAudioAutoDisable()
         } else {
@@ -726,6 +757,7 @@ final class SessionViewModel: ObservableObject {
                 scheduleAudioAutoDisable()
             }
         case .active:
+            refreshPermissions()
             Task { await phoneActions.refreshTimers() }
             if activeFrameSource == .rayBan, canTalk { rayBanManager.restoreGestureSession() }
             if !speechManager.isSpeaking, !speechManager.isListening, state != .disconnected { goIdle() }
@@ -738,17 +770,43 @@ final class SessionViewModel: ObservableObject {
 
     func connect() async {
         errorMessage = nil
-        if config.connectionMode.usesPC {
-            if config.baseURL != nil, !config.channelToken.isEmpty {
-                await bridge.connect()
-            } else if !config.hasDirectKey {
-                errorMessage = "Not paired yet – scan the QR code in the PC dashboard or set up \"No PC\" in Settings"
-            }
-        }
+        if config.connectionMode.usesPC, config.isConfigured { await bridge.connect() }
         if route == .direct { activateDirect() }
-        if route == .none && config.connectionMode == .direct {
-            errorMessage = DirectError.missingKey.localizedDescription
+    }
+
+    /// App opened: connect, or show the guided setup if nothing is set up yet
+    func start() async {
+        refreshPermissions()
+        if !config.hasDirectKey && !config.isConfigured { showSetup = true }
+        await connect()
+    }
+
+    /// Checked key from the setup page. Without a paired PC the app talks to Claude directly from now on.
+    func saveClaudeKey(_ key: String) {
+        var updated = config
+        updated.anthropicAPIKey = key
+        if !updated.isConfigured { updated.connectionMode = .direct }
+        config = updated
+        Task { await connect() }
+    }
+
+    func refreshPermissions() {
+        guard !DemoMode.isActive, micAllowed != SpeechManager.isAuthorized else { return }
+        micAllowed = SpeechManager.isAuthorized
+    }
+
+    /// Asks once; after a "no" iOS doesn't ask again, so open its settings instead
+    func allowMicrophone() async {
+        micAllowed = await speechManager.requestAuthorization()
+        if micAllowed {
+            await connect()
+        } else if let url = URL(string: UIApplication.openSettingsURLString) {
+            _ = await UIApplication.shared.open(url)
         }
+    }
+
+    func playVoiceTest() {
+        announce(stylistStore.settings.polite("If you can hear me, the glasses are ready"), note: false)
     }
 
     /// Get going without a PC: start the camera and listen for the wake word
@@ -819,7 +877,10 @@ final class SessionViewModel: ObservableObject {
         notice = pairing.remote == nil
             ? "Paired with \(pairing.host)"
             : "Paired – via Wi-Fi at home, via Tailscale when away"
-        Task { await connect() }
+        Task {
+            if !micAllowed { micAllowed = await speechManager.requestAuthorization() }
+            await connect()
+        }
     }
 
     func connectGlasses() async {
@@ -945,6 +1006,19 @@ final class SessionViewModel: ObservableObject {
     // MARK: - Speech
 
     /// Microphone button: listen immediately in standby or idle, cancel while listening
+    /// Microphone button: talk, stop, or fix whatever keeps Jarvis from listening
+    func micTapped() {
+        if state == .speaking {
+            interruptSpeaking()
+        } else if !canTalk {
+            if config.isConfigured { Task { await connect() } } else { showSetup = true }
+        } else if !micAllowed {
+            Task { await allowMicrophone() }
+        } else {
+            toggleListening()
+        }
+    }
+
     func toggleListening() {
         if speechManager.listenMode == .command {
             speechManager.stopListening()
@@ -981,7 +1055,7 @@ final class SessionViewModel: ObservableObject {
     private func handleGlassesGesture(_ gesture: GlassesGesture) {
         guard activeFrameSource == .rayBan else { return }
         guard canTalk else {
-            notice = "Not connected – pair with the PC or set up \"No PC\""
+            showSetup = true
             return
         }
         UIImpactFeedbackGenerator(style: .medium).impactOccurred()
@@ -1137,7 +1211,8 @@ final class SessionViewModel: ObservableObject {
         // This used to be "guard isConnected" – that completely blocked the no-PC (direct) route
         let currentRoute = route
         guard currentRoute != .none else {
-            errorMessage = "Not connected – pair with the PC or set up \"No PC\""
+            errorMessage = config.isConfigured ? "The PC isn't reachable right now" : "Add your Claude key first"
+            showSetup = !config.isConfigured
             return
         }
 
@@ -1769,10 +1844,18 @@ final class SessionViewModel: ObservableObject {
         }
         scanner.mayScanNow = { [weak self] in
             guard let self else { return false }
+            // People talking nearby only delay the announcement, never the looking –
+            // otherwise a busy shop would stop the scan completely
             return !self.isProcessing && !self.speechManager.isSpeaking
-                && !self.speechManager.isHumanConversationActive
                 && !self.tripStore.fittingRoomActive
                 && (self.state == .standby || self.state == .idle)
+        }
+        scanner.addressPrefix = { [weak self] in self?.stylistStore.settings.addressPrefix ?? "Sir, " }
+        scanner.taste = { [weak self] in self?.styleStore.profile.summary ?? "" }
+        scanner.onTick = { [weak self] in self?.speakPendingFind() }
+        scanner.onProblem = { [weak self] problem in
+            guard let self, !self.isProcessing, !self.speechManager.isSpeaking else { return }
+            self.announce(problem.spoken)
         }
         scanner.settings = { [weak self] in self?.thriftStore.settings ?? ThriftSettings() }
         scanner.marketplace = { [weak self] in self?.priceStore.settings.marketplace ?? .ebayCA }
@@ -1857,27 +1940,33 @@ final class SessionViewModel: ObservableObject {
             return
         }
         guard config.hasDirectKey else {
-            announce("Thrift scanning needs your Claude API key. Add it in Settings under No PC.")
+            showSetup = true
+            announce("I need your Claude API key before I can look for you. Please add it here.")
             return
         }
+        // From here on it is hands-free, also when it was started by tapping or typing
+        typedConversation = false
+        pendingFinds.clear()
         // Glasses path still needs the glasses registered; the iPhone camera
         // scans on its own when no glasses are connected (phone-only mode).
         if activeFrameSource == .rayBan {
             guard rayBanManager.isRegistered else {
-                announce("Thrift scanning needs the Ray-Ban glasses connected.")
+                showSetup = true
+                announce(GlassesCaptureFailure.notRegistered.message)
                 return
             }
         }
         liveScanSource = activeFrameSource
+        spottedFinds = []
         if !isThriftMode { modeManager.setActiveMode(VisionMode.thrift) }
-        notice = activeFrameSource == .rayBan ? "Starting the glasses camera …" : "Starting the iPhone camera …"
+        isStartingScan = true
         goIdle()
         Task { [weak self] in
             guard let self else { return }
+            defer { self.isStartingScan = false }
             if self.activeFrameSource == .iPhone {
                 // Phone-only scan: iPhone camera + frame pump to the pause detector.
                 let started = await self.startPhoneCameraForScan()
-                self.notice = nil
                 guard started else {
                     self.liveScanSource = nil
                     self.announce("The iPhone camera did not start, so thrift mode is off.")
@@ -1896,11 +1985,17 @@ final class SessionViewModel: ObservableObject {
                 self.announce("Thrift mode on — with the iPhone camera.", note: false)
                 return
             }
+            // Sleeping glasses can take half a minute – don't leave the user in silence
+            let slowStart = Task { [weak self, slowStartNotice = self.slowStartNotice] in
+                try? await Task.sleep(nanoseconds: slowStartNotice)
+                guard !Task.isCancelled, let self, !self.speechManager.isSpeaking else { return }
+                self.announce("Waking the glasses, one moment.", note: false)
+            }
             let started = await self.rayBanManager.beginScanning(detector: self.thriftScanner.detector, lowFrameRate: true)
-            self.notice = nil
+            slowStart.cancel()
             guard started else {
                 self.liveScanSource = nil
-                self.announce("The glasses camera did not start, so thrift mode is off.")
+                self.announce(self.glassesFailureText)
                 return
             }
             // Stopped or switched mode while the camera was starting
@@ -1914,8 +2009,16 @@ final class SessionViewModel: ObservableObject {
             self.usageTracker.scanStarted()
             self.thriftScanner.start()
             self.transcript.append(TranscriptMessage(role: .system, text: "🏷 Thrift mode on – scanning (2 fps, On pause)"))
-            self.announce("Thrift mode on.", note: false)
+            let hint = self.explainedThriftMode ? "" : " Just look around, I'll speak up when I see something good."
+            self.explainedThriftMode = true
+            self.announce(self.stylistStore.settings.polite("Thrift mode on") + hint, note: false)
         }
+    }
+
+    /// Why the glasses camera is not running, in words the user can act on
+    private var glassesFailureText: String {
+        rayBanManager.lastCaptureFailure?.message
+            ?? "Sir, the glasses camera did not start. Put the glasses on and check that they are connected in the Meta AI app."
     }
 
     /// Stop button and "stop thrift mode" / "stop scanning"
@@ -1939,7 +2042,11 @@ final class SessionViewModel: ObservableObject {
         transcript.append(TranscriptMessage(role: .system, text: "🏷 \(reason.note)"))
         // Don't talk over an answer that is on its way – the transcript line is enough then
         guard !isProcessing else { return }
-        announce(reason == .idleTimeout ? "Camera resting after a minute idle, sir." : "Thrift mode off.", note: false)
+        if reason == .cameraUnavailable, let failure = rayBanManager.lastCaptureFailure {
+            announce(failure.message, note: false)
+        } else {
+            announce(reason.spoken, note: false)
+        }
         applyPendingFrameSource()
     }
 
@@ -1962,7 +2069,7 @@ final class SessionViewModel: ObservableObject {
     func stopPOVRecording() {
         Task {
             if let saved = await stopPOVRecordingAsync() {
-                announce("Video saved — \(saved.durationLabel). You'll find it in Settings, under Recording.")
+                announce("Video saved — \(saved.durationLabel). You'll find it in Settings, Advanced, Glasses and camera.")
             }
         }
     }
@@ -2066,7 +2173,7 @@ final class SessionViewModel: ObservableObject {
                 return
             }
             if let saved = await stopPOVRecordingAsync() {
-                announce("Video saved — \(saved.durationLabel). You'll find it in Settings, under Recording.")
+                announce("Video saved — \(saved.durationLabel). You'll find it in Settings, Advanced, Glasses and camera.")
             } else {
                 announce("Recording stopped, but there was no video to save.")
             }
@@ -2090,8 +2197,7 @@ final class SessionViewModel: ObservableObject {
 
     /// Worth announcing (the scanner already checked confidence, minimum resale and repeats)
     private func announceScanHit(_ result: ThriftScanResult, evidence: PriceEvidence?) {
-        guard thriftScanner.isScanning, !isProcessing, !speechManager.isSpeaking,
-              state == .standby || state == .idle else { return }
+        guard thriftScanner.isScanning else { return }
         let tag = evidence?.displayRange ?? result.resale
         var captureId: UUID?
         if let hit = thriftScanner.lastHit, let eye = hit.eyeLevelCapture {
@@ -2110,7 +2216,34 @@ final class SessionViewModel: ObservableObject {
         transcript.append(TranscriptMessage(role: .assistant,
             text: "🏷 \(result.say)" + (tag.isEmpty ? "" : " (\(tag))"),
             captureId: captureId))
+        let photo = thriftScanner.lastHit?.photo
+        let title = [result.brand, result.item].filter { !$0.isEmpty }.joined(separator: " ")
+        let saved = unifiedStore.upsert(UnifiedItem(
+            tripId: tripStore.activeTrip?.id,
+            storeName: tripStore.activeTrip?.storeName ?? "",
+            brand: result.brand, itemType: result.item,
+            colors: result.color.isEmpty ? [] : [result.color],
+            conditionNotes: result.conditionWarning,
+            tagPrice: result.tagPrice, priceEvidence: evidence, resaleText: tag,
+            verdictReason: thriftScanner.lastHit?.verdictReason ?? "",
+            status: .flagged
+        ), photo: photo)
+        currentFocusItemId = saved.id
+        let find = SpottedFind(id: UUID(), itemId: saved.id, title: title.prefix(1).uppercased() + title.dropFirst(), line: result.say,
+                               price: tag, image: photo, date: Date())
+        spottedFinds.insert(find, at: 0)
+        if spottedFinds.count > maxSpottedFinds { spottedFinds.removeLast() }
+        if isInBackground { FindNotifier.post(find) }
         UINotificationFeedbackGenerator().notificationOccurred(.success)
+        // Speaking may have to wait for a quiet moment; the scanner asks again on every tick
+        pendingFinds.add(result.say)
+        speakPendingFind()
+    }
+
+    private func speakPendingFind() {
+        guard thriftScanner.isScanning, !isProcessing, !speechManager.isSpeaking,
+              !tripStore.fittingRoomActive, state == .standby || state == .idle,
+              let line = pendingFinds.next(othersTalking: speechManager.isHumanConversationActive) else { return }
         speechManager.stopListening()
         state = .speaking
         Chime.shared.playFind()
@@ -2119,7 +2252,7 @@ final class SessionViewModel: ObservableObject {
             guard let self, self.state == .speaking, !self.speechManager.isSpeaking else { return }
             self.restAfterSpeech = false
             self.announcedScanHit = true
-            self.speak(result.say, audioPath: nil)
+            self.speak(line, audioPath: nil)
         }
     }
 
@@ -2367,6 +2500,10 @@ final class SessionViewModel: ObservableObject {
                 && (self.state == .standby || self.state == .idle)
         }
         scanner.settings = { [weak self] in self?.stylistStore.settings ?? StylistSettings() }
+        scanner.onProblem = { [weak self] problem in
+            guard let self, !self.isProcessing, !self.speechManager.isSpeaking else { return }
+            self.announce(problem.spoken)
+        }
         scanner.thrift = { [weak self] in self?.thriftStore.settings ?? ThriftSettings() }
         scanner.profile = { [weak self] in self?.styleStore.profile ?? StyleProfile() }
         scanner.marketplace = { [weak self] in self?.priceStore.settings.marketplace ?? .ebayCA }
@@ -2526,7 +2663,7 @@ final class SessionViewModel: ObservableObject {
             return
         }
         guard config.hasDirectKey else {
-            announce("The stylist needs your Claude API key. Add it in Settings under No PC.")
+            announce("The stylist needs your Claude API key. Add it in Settings.")
             return
         }
         // Glasses path still needs the glasses registered; the iPhone camera
@@ -2572,7 +2709,7 @@ final class SessionViewModel: ObservableObject {
             self.notice = nil
             guard started else {
                 self.liveScanSource = nil
-                self.announce("The glasses camera did not start, so the stylist is off.")
+                self.announce(self.glassesFailureText)
                 return
             }
             guard self.isStylistMode, self.rayBanManager.scanning else {
@@ -2610,7 +2747,7 @@ final class SessionViewModel: ObservableObject {
         liveScanSource = nil
         transcript.append(TranscriptMessage(role: .system, text: "🛍 \(reason.note)"))
         guard !isProcessing else { return }
-        announce(reason == .idleTimeout ? "Camera resting after a minute idle, sir." : "Stylist off.", note: false)
+        announce(reason.spoken, note: false)
         applyPendingFrameSource()
     }
 
@@ -2966,7 +3103,7 @@ final class SessionViewModel: ObservableObject {
     /// Part D: "Rescan" / "look again" — captures 2 fresh frames at 1024 px and gives a fuller read of every item in view
     private func runHighResRescan() async {
         guard config.hasDirectKey else {
-            announce("Rescanning needs your Claude API key under Settings, No PC, sir.")
+            announce("Rescanning needs your Claude API key in Settings, sir.")
             return
         }
         guard !isProcessing else { return }
@@ -3414,7 +3551,7 @@ final class SessionViewModel: ObservableObject {
 
     func addClosetItem(from image: UIImage, alreadyPrepared: Bool = false) async -> String {
         guard config.hasDirectKey else {
-            return "Add your Claude API key in Settings → No PC first."
+            return "Add your Claude API key in Settings first."
         }
         // Privacy: fail safely – never catalog a photo that cannot be privacy-checked
         guard let image = PrivacyImageProcessor.sanitizeForStorageOrNil(ImageTools.normalizedUp(image)) else {
@@ -3438,7 +3575,7 @@ final class SessionViewModel: ObservableObject {
 
     private func addCurrentViewToCloset() async {
         guard config.hasDirectKey else {
-            announce("Adding to your closet needs your Claude API key under Settings, No PC, sir.")
+            announce("Adding to your closet needs your Claude API key in Settings, sir.")
             return
         }
         let prepared: PreparedCapture?
@@ -3553,7 +3690,7 @@ final class SessionViewModel: ObservableObject {
 
     private func startAuthenticityCheck() async {
         guard config.hasDirectKey else {
-            announce("The authenticity red-flag check needs your Claude API key under Settings, No PC, sir.")
+            announce("The authenticity red-flag check needs your Claude API key in Settings, sir.")
             return
         }
         let seen = stylistScanner.currentItem()
@@ -3641,7 +3778,7 @@ final class SessionViewModel: ObservableObject {
 
     private func startConditionInspection(targetItemId: UUID?) async {
         guard config.hasDirectKey else {
-            announce("Condition inspection needs your Claude API key under Settings, No PC, sir.")
+            announce("Condition inspection needs your Claude API key in Settings, sir.")
             return
         }
         let item: UnifiedItem?

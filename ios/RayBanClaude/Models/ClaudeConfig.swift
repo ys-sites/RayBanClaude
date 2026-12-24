@@ -70,7 +70,9 @@ struct ClaudeConfig: Codable, Equatable {
     var anthropicAPIKey: String = ""
 
     /// Direct mode usable? (API key present)
-    var hasDirectKey: Bool { anthropicAPIKey.hasPrefix("sk-ant-") && anthropicAPIKey.count >= 20 }
+    var hasDirectKey: Bool { Self.isKeyShaped(anthropicAPIKey) }
+
+    static func isKeyShaped(_ key: String) -> Bool { key.hasPrefix("sk-ant-") && key.count >= 20 }
 
     static let defaultPort = 18790
     static let supportedLanguages: [(code: String, name: String)] = [

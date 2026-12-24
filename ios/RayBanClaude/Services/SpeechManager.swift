@@ -265,6 +265,12 @@ final class SpeechManager: NSObject, ObservableObject {
         pauseThreshold = threshold
     }
 
+    /// Both permissions already given (never asks)
+    static var isAuthorized: Bool {
+        SFSpeechRecognizer.authorizationStatus() == .authorized
+            && AVAudioApplication.shared.recordPermission == .granted
+    }
+
     func requestAuthorization() async -> Bool {
         let speech = await withCheckedContinuation { continuation in
             SFSpeechRecognizer.requestAuthorization { continuation.resume(returning: $0) }

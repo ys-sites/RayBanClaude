@@ -21,7 +21,7 @@ struct TripJournalView: View {
                 if past.isEmpty && tripStore.activeTrip == nil {
                     VStack(alignment: .leading, spacing: 6) {
                         Text("No trips recorded yet, sir.")
-                            .font(.system(.headline, design: .serif))
+                            .font(.hudDisplay(17))
                         Text("Say \"Jarvis, we're at Renaissance\" when you walk into a shop to track your basket, budget, and finds.")
                             .font(.subheadline)
                             .foregroundStyle(.secondary)
@@ -56,7 +56,7 @@ struct TripJournalView: View {
             VStack(alignment: .leading, spacing: 6) {
                 HStack {
                     Text(trip.storeName)
-                        .font(.system(.title3, design: .serif))
+                        .font(.hudDisplay(20))
                     Spacer()
                     Text("Active")
                         .font(.caption.weight(.medium))
@@ -81,7 +81,7 @@ struct TripJournalView: View {
         let totalSeen = itemStore.items(inTrip: trip.id).count
         return VStack(alignment: .leading, spacing: 4) {
             Text(trip.storeName)
-                .font(.system(.headline, design: .serif))
+                .font(.hudDisplay(17))
             Text("\(trip.startedAt.formatted(date: .abbreviated, time: .shortened)) · \(boughtCount) bought · \(totalSeen) logged")
                 .font(.caption)
                 .foregroundStyle(.secondary)
@@ -113,7 +113,7 @@ struct TripDetailView: View {
                 Section("Fitting room try-ons") {
                     ForEach(trip.tryOns) { t in
                         VStack(alignment: .leading, spacing: 3) {
-                            Text(t.label).font(.system(.subheadline, design: .serif))
+                            Text(t.label).font(.hudDisplay(15))
                             Text(t.verdict).font(.caption).foregroundStyle(.secondary)
                         }
                     }
@@ -153,7 +153,7 @@ struct UnifiedItemRow: View {
             itemThumb
             VStack(alignment: .leading, spacing: 3) {
                 Text(item.title)
-                    .font(.system(.headline, design: .serif))
+                    .font(.hudDisplay(17))
                     .lineLimit(1)
                 HStack(spacing: 8) {
                     Text(item.status.label)
@@ -206,8 +206,15 @@ struct UnifiedItemRow: View {
 }
 
 struct UnifiedItemDetailView: View {
-    let item: UnifiedItem
-    @ObservedObject var itemStore: UnifiedItemStore
+    private let opened: UnifiedItem
+    @ObservedObject private var itemStore: UnifiedItemStore
+    /// The current state, so that a new status shows at once
+    private var item: UnifiedItem { itemStore.items.first { $0.id == opened.id } ?? opened }
+
+    init(item: UnifiedItem, itemStore: UnifiedItemStore) {
+        self.opened = item
+        self.itemStore = itemStore
+    }
 
     var body: some View {
         List {
@@ -226,7 +233,7 @@ struct UnifiedItemDetailView: View {
 
             Section("Details") {
                 Text(item.title)
-                    .font(.system(.title2, design: .serif))
+                    .font(.hudDisplay(22))
                 LabeledContent("Status", value: item.status.label)
                 if !item.size.isEmpty { LabeledContent("Size", value: item.size) }
                 if !item.material.isEmpty { LabeledContent("Material", value: item.material) }
@@ -337,7 +344,7 @@ struct MyStoresView: View {
                 } else {
                     ForEach(tripStore.stores) { store in
                         VStack(alignment: .leading, spacing: 3) {
-                            Text(store.storeName).font(.system(.headline, design: .serif))
+                            Text(store.storeName).font(.hudDisplay(17))
                             Text(store.notes).font(.caption).foregroundStyle(.secondary)
                         }
                     }

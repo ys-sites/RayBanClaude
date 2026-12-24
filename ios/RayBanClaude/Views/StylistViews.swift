@@ -31,7 +31,6 @@ struct StylistScanBar: View {
                     Label(scanner.isScanning ? "Stop" : "Start stylist",
                           systemImage: scanner.isScanning ? "stop.fill" : "sparkles")
                         .font(.hudMono(12, weight: .semibold))
-                        .textCase(.uppercase)
                         .foregroundStyle(scanner.isScanning ? Color.hudBad : stylistGold)
                         .padding(.horizontal, 12)
                         .padding(.vertical, 7)
@@ -45,7 +44,6 @@ struct StylistScanBar: View {
                     if scanner.isScanning {
                         Text(scanner.fallbackNote ?? "Watching · \(scanner.effectiveSpeed.shortLabel)")
                             .font(.hudMono(11, weight: .semibold))
-                            .textCase(.uppercase)
                             .foregroundStyle(stylistGold)
                             .lineLimit(1)
                         Text(StylistFormat.scanLine(scanner, priceLookups: priceStore.totalLookups))
@@ -191,7 +189,7 @@ struct StylistSettingsSection: View {
         changes that). The session cost limit under Thrift applies here too.
         """
         if !store.settings.voice.isEmpty && !kokoro.isDownloaded {
-            text += " The stylist voice needs the Kokoro voice downloaded (Settings → Voice) – until then the main voice speaks."
+            text += " The stylist voice needs the Kokoro voice downloaded (in Settings) – until then the main voice speaks."
         }
         return text
     }

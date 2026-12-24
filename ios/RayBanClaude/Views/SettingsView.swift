@@ -1,11 +1,192 @@
 import SwiftUI
 
+/// The few things worth changing. Everything else is under "Advanced".
 struct SettingsView: View {
+    @ObservedObject private var viewModel: SessionViewModel
+    @ObservedObject private var thriftStore: ThriftStore
+    @ObservedObject private var stylistStore: StylistStore
+    @ObservedObject private var styleStore: StyleProfileStore
+
+    init(viewModel: SessionViewModel) {
+        self.viewModel = viewModel
+        self.thriftStore = viewModel.thriftStore
+        self.stylistStore = viewModel.stylistStore
+        self.styleStore = viewModel.styleStore
+    }
+
+    var body: some View {
+        NavigationStack {
+            List {
+                Group {
+                    Section {
+                        Button { viewModel.showSetup = true } label: {
+                            GlassesSettingsRow(glasses: viewModel.rayBanManager)
+                        }
+                        NavigationLink {
+                            ClaudeKeyPage(viewModel: viewModel)
+                        } label: {
+                            LabeledContent("Claude key", value: viewModel.config.hasDirectKey ? "Saved" : "Missing")
+                        }
+                    }
+                    Section {
+                        Toggle("Listen for “Hey Jarvis”", isOn: $viewModel.config.wakeWordEnabled)
+                        Toggle("Also while the iPhone is locked", isOn: $viewModel.config.listenWhenLocked)
+                            .disabled(!viewModel.config.wakeWordEnabled)
+                        Picker("Jarvis calls me", selection: $stylistStore.settings.address) {
+                            ForEach(StylistAddress.allCases) { Text($0.label).tag($0) }
+                        }
+                        if stylistStore.settings.address == .firstName {
+                            TextField("First name", text: $stylistStore.settings.firstName)
+                                .textInputAutocapitalization(.words)
+                                .autocorrectionDisabled()
+                        }
+                        JarvisVoiceRow(viewModel: viewModel)
+                    } header: { HUDLabel("Jarvis") }
+                    Section {
+                        Toggle("Point out pieces that look good", isOn: $thriftStore.settings.announceStyle)
+                        Stepper(value: $thriftStore.settings.minResale, in: ThriftSettings.minResaleRange, step: 5) {
+                            LabeledContent("Worth reselling from", value: "$\(thriftStore.settings.minResale)")
+                        }
+                        NavigationLink {
+                            StyleProfileView(store: styleStore, viewModel: viewModel)
+                        } label: {
+                            LabeledContent("My sizes and style", value: styleStore.profile.isEmpty ? "Not set up" : "Set up")
+                        }
+                    } header: { HUDLabel("Thrifting") }
+                    Section {
+                        NavigationLink("Advanced") { AdvancedSettingsView(viewModel: viewModel) }
+                    }
+                }
+                .hudSection()
+            }
+            .listStyle(.insetGrouped)
+            .navigationTitle("Settings")
+            .hudList()
+        }
+    }
+}
+
+private struct GlassesSettingsRow: View {
+    @ObservedObject var glasses: RayBanManager
+
+    private var status: String {
+        if glasses.hasActiveDevice { return glasses.batteryLevel.map { "Connected, \($0) %" } ?? "Connected" }
+        return glasses.isRegistered ? "Not connected right now" : "Not linked yet"
+    }
+
+    var body: some View {
+        HStack(spacing: 14) {
+            Image(systemName: "eyeglasses")
+                .font(.system(size: 18))
+                .foregroundStyle(Color.hudCyan)
+                .frame(width: 44, height: 44)
+                .background(Color.hudTint, in: Circle())
+            VStack(alignment: .leading, spacing: 2) {
+                Text("Glasses").font(.hudDisplay(17, weight: .semibold)).foregroundStyle(Color.hudInk)
+                Text(status).font(.subheadline).foregroundStyle(glasses.hasActiveDevice ? Color.hudOK : Color.hudMuted)
+            }
+            Spacer()
+            Image(systemName: "chevron.right").font(.footnote.weight(.semibold)).foregroundStyle(Color.hudMuted)
+        }
+        .padding(.vertical, 4)
+        .contentShape(Rectangle())
+    }
+}
+
+private struct ClaudeKeyPage: View {
+    @ObservedObject var viewModel: SessionViewModel
+    @Environment(\.dismiss) private var dismiss
+
+    var body: some View {
+        ScrollView {
+            ClaudeKeyForm(viewModel: viewModel) { dismiss() }
+                .card(padding: 20)
+                .padding(20)
+            if viewModel.config.hasDirectKey {
+                Button("Remove the saved key", role: .destructive) { viewModel.config.anthropicAPIKey = "" }
+                    .frame(minHeight: 44)
+            }
+        }
+        .background(Color.hudBackground.ignoresSafeArea())
+        .navigationTitle("Claude key")
+        .navigationBarTitleDisplayMode(.inline)
+    }
+}
+
+/// Download Jarvis's own voice, or hear it
+private struct JarvisVoiceRow: View {
+    @ObservedObject var viewModel: SessionViewModel
+    @ObservedObject private var kokoro = KokoroSpeech.shared
+
+    var body: some View {
+        if case .downloading(let fraction) = kokoro.state {
+            ProgressView(value: fraction) { Text("Downloading Jarvis's voice") }.tint(.hudCyan)
+        } else if viewModel.config.voiceEngine == .kokoro, !kokoro.isDownloaded {
+            Button("Download Jarvis's own voice (100 MB)", systemImage: "arrow.down.circle") {
+                kokoro.download(voice: viewModel.config.kokoroVoice)
+            }
+        } else {
+            Button("Hear Jarvis", systemImage: "speaker.wave.2") { viewModel.playVoiceTest() }
+        }
+    }
+}
+
+// MARK: - Advanced
+
+enum AdvancedPage: String, CaseIterable, Identifiable {
+    case voice = "Voice and listening", camera = "Glasses and camera", shopping = "Shopping and prices"
+    case style = "Style and closet", memory = "Memory and expert modes", data = "Usage and data"
+    case connection = "Claude and PC connection"
+
+    var id: String { rawValue }
+
+    var icon: String {
+        switch self {
+        case .voice: return "waveform"
+        case .camera: return "camera"
+        case .shopping: return "tag"
+        case .style: return "hanger"
+        case .memory: return "brain"
+        case .data: return "chart.bar"
+        case .connection: return "desktopcomputer"
+        }
+    }
+}
+
+struct AdvancedSettingsView: View {
+    let viewModel: SessionViewModel
+
+    var body: some View {
+        List {
+            Group {
+                Section {
+                    ForEach(AdvancedPage.allCases) { page in
+                        NavigationLink {
+                            AdvancedPageView(viewModel: viewModel, rayBanManager: viewModel.rayBanManager,
+                                             modeManager: viewModel.modeManager, page: page)
+                        } label: {
+                            Label(page.rawValue, systemImage: page.icon)
+                        }
+                    }
+                } footer: {
+                    Text("Everything here has a sensible default. You don't need to change it.")
+                }
+            }
+            .hudSection()
+        }
+        .listStyle(.insetGrouped)
+        .navigationTitle("Advanced")
+        .navigationBarTitleDisplayMode(.inline)
+        .hudList()
+    }
+}
+
+struct AdvancedPageView: View {
     @ObservedObject var viewModel: SessionViewModel
     @ObservedObject var rayBanManager: RayBanManager
     @ObservedObject var modeManager: ModeManager
+    let page: AdvancedPage
     @ObservedObject private var kokoro = KokoroSpeech.shared
-    @Environment(\.dismiss) private var dismiss
 
     @State private var portText = ""
     @State private var testResult: (ok: Bool, text: String)?
@@ -19,61 +200,59 @@ struct SettingsView: View {
 
     private let accent = Color.hudCyan
 
+    init(viewModel: SessionViewModel, rayBanManager: RayBanManager, modeManager: ModeManager, page: AdvancedPage) {
+        self.viewModel = viewModel
+        self.rayBanManager = rayBanManager
+        self.modeManager = modeManager
+        self.page = page
+    }
+
     var body: some View {
-        NavigationStack {
-            List {
-                Group {
-                    // 1. Jarvis (voice, persona, wake word, barge-in)
-                    voiceSection
-                    voiceEngineSection
-                    // 2. Glasses (Ray-Ban Meta & Camera)
-                    rayBanSection
-                    cameraSection
-                    RecordingSettingsSection(viewModel: viewModel)
-                    // 3. Shopping (Trips, My stores, Thrift, Price data)
-                    shoppingSection
-                    ThriftSettingsSection(store: viewModel.thriftStore, scanner: viewModel.thriftScanner,
-                                          priceStore: viewModel.priceStore)
-                    PriceDataSettingsSection(store: viewModel.priceStore, likedStore: viewModel.likedStore,
-                                             calendar: viewModel.calendarProvider)
-                    // 4. Style (Profile, Closet, Shortlist, Memory, Modes)
-                    StylistSettingsSection(viewModel: viewModel, store: viewModel.stylistStore,
-                                           scanner: viewModel.stylistScanner, styleStore: viewModel.styleStore,
-                                           priceStore: viewModel.priceStore)
-                    memorySection
-                    modesSection
-                    // 5. Data (Usage, Unified Archive, Weekly auto-backup, Weather city)
-                    dataSection
-                    // 6. Connection (PC, Direct API key, About)
-                    connectionSection
-                    directSection
-                    aboutSection
-                }
-                .hudSection()
-            }
-            .listStyle(.insetGrouped)
-            .navigationTitle("Settings")
-            .hudList()
-            .hudKeyboardDismissible()
-            .sheet(isPresented: $showRayBanInstructions) { RayBanInstructionsView() }
-            .sheet(isPresented: $showAddCustomMode) { AddCustomModeView(modeManager: modeManager) }
-            .onAppear {
-                portText = String(viewModel.config.gatewayPort)
-                bargeInEnabled = viewModel.speechManager.bargeInEnabled
-            }
-            .toolbar {
-                ToolbarItem(placement: .topBarLeading) {
-                    Button("Done") { dismiss() }.fontWeight(.semibold)
-                }
-                ToolbarItem(placement: .topBarTrailing) {
-                    Button(viewModel.isConnected ? "Reconnect" : "Connect") {
-                        Task { await viewModel.connect() }
-                        dismiss()
-                    }
-                    .fontWeight(.semibold)
-                }
-            }
-            .onAppear { portText = String(viewModel.config.gatewayPort) }
+        List {
+            Group { sections }.hudSection()
+        }
+        .listStyle(.insetGrouped)
+        .navigationTitle(page.rawValue)
+        .navigationBarTitleDisplayMode(.inline)
+        .hudList()
+        .hudKeyboardDismissible()
+        .sheet(isPresented: $showRayBanInstructions) { RayBanInstructionsView() }
+        .sheet(isPresented: $showAddCustomMode) { AddCustomModeView(modeManager: modeManager) }
+        .onAppear {
+            portText = String(viewModel.config.gatewayPort)
+            bargeInEnabled = viewModel.speechManager.bargeInEnabled
+        }
+    }
+
+    @ViewBuilder
+    private var sections: some View {
+        switch page {
+        case .voice:
+            voiceSection
+            voiceEngineSection
+        case .camera:
+            rayBanSection
+            cameraSection
+            RecordingSettingsSection(viewModel: viewModel)
+        case .shopping:
+            shoppingSection
+            ThriftSettingsSection(store: viewModel.thriftStore, scanner: viewModel.thriftScanner,
+                                  priceStore: viewModel.priceStore)
+            PriceDataSettingsSection(store: viewModel.priceStore, likedStore: viewModel.likedStore,
+                                     calendar: viewModel.calendarProvider)
+        case .style:
+            StylistSettingsSection(viewModel: viewModel, store: viewModel.stylistStore,
+                                   scanner: viewModel.stylistScanner, styleStore: viewModel.styleStore,
+                                   priceStore: viewModel.priceStore)
+        case .memory:
+            memorySection
+            modesSection
+        case .data:
+            dataSection
+            aboutSection
+        case .connection:
+            directSection
+            connectionSection
         }
     }
 
@@ -158,7 +337,6 @@ struct SettingsView: View {
                 VStack(alignment: .leading, spacing: 2) {
                     Text(viewModel.isConnected ? "Connected" : "Not connected")
                         .font(.hudDisplay(15))
-                        .textCase(.uppercase)
                         .foregroundStyle(Color.hudInk)
                     Text(connectionDetail)
                         .font(.caption).foregroundStyle(Color.hudMuted)
@@ -223,7 +401,7 @@ struct SettingsView: View {
     }
 
     private var connectionDetail: String {
-        guard viewModel.isConnected else { return "Scan the QR code or enter the details" }
+        guard viewModel.isConnected else { return "Only needed if you use Claude Code on your PC" }
         return viewModel.viaTailscale ? "Away via Tailscale – runs on your Claude subscription" : "PC reachable, token valid"
     }
 
@@ -424,7 +602,7 @@ struct SettingsView: View {
             Button {
                 showRayBanInstructions = true
             } label: {
-                Label("Ray-Ban Meta Gen 2 guide", systemImage: "book.closed.fill")
+                Label("Glasses guide and help", systemImage: "book.closed")
             }
         } header: {
             HUDLabel("Ray-Ban Meta")
@@ -588,7 +766,7 @@ struct SettingsView: View {
                 Link(destination: url) { Label("Project on GitHub", systemImage: "chevron.left.forwardslash.chevron.right") }
             }
         } header: {
-            HUDLabel("About RayBan Claude")
+            HUDLabel("About")
         } footer: {
             Text("Open source (MIT), fork of visionclaude. Unofficial project – not affiliated with Meta, Ray-Ban/EssilorLuxottica or Anthropic.")
         }
@@ -728,27 +906,14 @@ struct RayBanInstructionsView: View {
         NavigationStack {
             List {
                 Group {
-                    Section(hud: "Requirements") {
-                        Text("Ray-Ban Meta (Gen 2 or Gen 1), Oakley Meta or Meta Ray-Ban Display")
-                        Text("Meta AI app (version 290 or later) – glasses paired there")
-                        Text("Current glasses firmware (V128 or later) – the Meta AI app prompts for updates")
+                    Section(hud: "Set up") {
+                        GlassesHelp().padding(.vertical, 8)
                         linkRow("Get the Meta AI app", "https://apps.apple.com/app/meta-ai/id1662457680")
-                    }
-                    Section(hud: "1 · Turn on developer mode") {
-                        step(1, "Meta AI app → Settings → your glasses → Developer mode → on")
-                        step(2, "Restart the glasses: hold the button for 15 seconds, then press briefly")
-                        Text("Developer mode can switch itself off after firmware updates – if so, turn it on again.")
-                            .font(.caption).foregroundStyle(Color.hudMuted)
-                    }
-                    Section(hud: "2 · Connect in RayBan Claude") {
-                        step(3, "Settings → \"Connect glasses via Meta AI\"")
-                        step(4, "In the Meta AI app tap \"Allow\" – you will land back here")
-                        step(5, "Switch to \"Glasses\" at the bottom right and confirm the camera permission")
                     }
                     Section(hud: "Tips for Gen 2") {
                         Text("Unfold the temples – the stream stops when they are closed (it restarts automatically when you open them).")
                         Text("One tap on the touchpad pauses the connection, another resumes it.")
-                        Text("With gestures turned on (Settings → Ray-Ban Meta): double-tap the touchpad – Jarvis listens immediately, no \"Hey Jarvis\" needed. Short press of the capture button – photo, and Jarvis tells you what you see.")
+                        Text("With gestures turned on (Settings → Advanced → Glasses and camera): double-tap the touchpad – Jarvis listens immediately, no \"Hey Jarvis\" needed. Short press of the capture button – photo, and Jarvis tells you what you see.")
                         Text("While gestures are on, tap-and-hold ends the connection (the app reconnects after a few seconds), and swiping on the temple may not change the volume – adjust it on the iPhone or turn the gestures off.")
                         Text("Claude can take a sharp photo with the glasses on its own, e.g. to read text.")
                         Text("Below 10 % battery the glasses refuse the camera stream.")
@@ -762,18 +927,11 @@ struct RayBanInstructionsView: View {
                 .hudSection()
             }
             .hudList()
-            .navigationTitle("Set up Ray-Ban Meta")
+            .navigationTitle("Glasses guide")
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
                 ToolbarItem(placement: .topBarTrailing) { Button("Done") { dismiss() }.fontWeight(.semibold) }
             }
-        }
-    }
-
-    private func step(_ number: Int, _ text: String) -> some View {
-        HStack(alignment: .top, spacing: 12) {
-            HUDStepBadge(number: number)
-            Text(text)
         }
     }
 

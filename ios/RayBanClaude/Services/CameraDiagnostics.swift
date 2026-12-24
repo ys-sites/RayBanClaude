@@ -28,14 +28,17 @@ final class CameraDiagnostics: @unchecked Sendable {
 
 enum GlassesCaptureFailure: Error, Equatable {
     case notArmed, streamTimeout, sessionPausedByMeta, hingesClosed, permissionMissing, blackFrame, sessionInUse
-    case sessionFailed(String), permissionCheckFailed
+    case sessionFailed(String), permissionCheckFailed, notRegistered, notWorn, noVideo
     case unknown(String)
 
     var message: String {
         switch self {
         case .notArmed: return "Sir, the glasses camera is not armed. Shall I try again?"
         case .streamTimeout: return "Sir, the glasses capture timed out before an image arrived. Shall I try again?"
-        case .sessionPausedByMeta: return "Sir, Meta paused the glasses session. Resume it and try again."
+        case .sessionPausedByMeta: return "Sir, the glasses paused their camera. Put them on, tap the side once, and ask me again."
+        case .notRegistered: return "Sir, the glasses aren't linked to this app yet. Tap Connect glasses in the app."
+        case .notWorn: return "Sir, please put the glasses on. Their camera only works while you wear them."
+        case .noVideo: return "Sir, the glasses camera is on but sends no picture. Put the glasses in their case for a moment, then try again."
         case .hingesClosed: return "Sir, please open the glasses temples and try again."
         case .permissionMissing: return "Sir, allow camera permission in the Meta AI app."
         case .blackFrame: return "Sir, the glasses returned a black frame. Shall I try again?"

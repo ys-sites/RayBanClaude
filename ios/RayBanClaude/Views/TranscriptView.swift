@@ -7,7 +7,7 @@ struct TranscriptView: View {
     var onRecalibrate: () -> Void = {}
     var onTapOutside: () -> Void = {}
 
-    @State private var showRecentViews = true
+    @State private var showRecentViews = false
     @State private var viewerSelection: UUID?
 
     var body: some View {
@@ -43,11 +43,6 @@ struct TranscriptView: View {
                 }
             }
         }
-        // Solid panel background so orb/hint text never bleeds through behind the transcript
-        .background(Color.hudSurface)
-        .clipShape(RoundedRectangle(cornerRadius: HUDMetrics.radius, style: .continuous))
-        .overlay(RoundedRectangle(cornerRadius: HUDMetrics.radius, style: .continuous)
-            .strokeBorder(Color.hudLine, lineWidth: HUDMetrics.hairline))
         .fullScreenCover(item: viewerBinding) { item in
             CaptureGalleryViewer(
                 captureStore: captureStore,
@@ -79,7 +74,6 @@ struct TranscriptView: View {
                     Text("Recent views (\(captureStore.recentScans.count))")
                         .font(.hudMono(10, weight: .semibold))
                         .foregroundStyle(Color.hudMuted)
-                        .textCase(.uppercase)
                     Spacer()
                     Image(systemName: showRecentViews ? "chevron.up" : "chevron.down")
                         .font(.system(size: 10, weight: .semibold))
@@ -160,31 +154,24 @@ struct MessageBubble: View {
 
     private var isUser: Bool { message.role == .user }
 
-    /// You in gold, Jarvis/Claude in brass/cyan
-    private var roleColor: Color { isUser ? .hudGold : .hudCyan }
-
+    /// You in burgundy, Jarvis on a white card
     private var bubble: some View {
         let shape = RoundedRectangle(cornerRadius: HUDMetrics.radius, style: .continuous)
         return HStack(alignment: .bottom, spacing: 6) {
             if isUser { Spacer(minLength: 44) }
-            VStack(alignment: isUser ? .trailing : .leading, spacing: 6) {
-                HStack(spacing: 4) {
-                    Text(isUser ? "You" : "Jarvis")
-                        .font(.hudMono(10, weight: .semibold))
-                        .tracking(1.2)
-                        .foregroundStyle(roleColor)
-                        .textCase(.uppercase)
+            VStack(alignment: .leading, spacing: 6) {
+                HStack(alignment: .lastTextBaseline, spacing: 6) {
+                    Text(message.text)
+                        .font(.callout)
+                        .foregroundStyle(isUser ? Color.hudOnAccent : Color.hudInk)
+                        .fixedSize(horizontal: false, vertical: true)
+                        .textSelection(.enabled)
+                        .accessibilityLabel("\(isUser ? "You" : "Jarvis"): \(message.text)")
                     if isUser && !message.delivered {
-                        Image(systemName: "clock").font(.system(size: 8)).foregroundStyle(Color.hudMuted)
+                        Image(systemName: "clock").font(.caption2).foregroundStyle(Color.hudOnAccent.opacity(0.7))
                             .accessibilityLabel("sending")
                     }
                 }
-                Text(message.text)
-                    .font(.system(size: 14))
-                    .foregroundStyle(Color.hudInk)
-                    .multilineTextAlignment(isUser ? .trailing : .leading)
-                    .fixedSize(horizontal: false, vertical: true)
-                    .textSelection(.enabled)
 
                 if let capture, let captureStore {
                     CapturePairThumbnail(item: capture, store: captureStore) {
@@ -207,14 +194,10 @@ struct MessageBubble: View {
                     .foregroundStyle(Color.hudCyan.opacity(0.75))
                 }
             }
-            .padding(.horizontal, 12)
-            .padding(.vertical, 8)
-            .background(Color.hudBackground, in: shape)
-            .overlay(alignment: isUser ? .trailing : .leading) {
-                Rectangle().fill(roleColor).frame(width: 2)
-            }
-            .overlay(shape.strokeBorder(roleColor.opacity(isUser ? 0.35 : 0.25), lineWidth: HUDMetrics.hairline))
-            .clipShape(shape)
+            .padding(.horizontal, 14)
+            .padding(.vertical, 10)
+            .background(isUser ? Color.hudCyan : Color.hudSurface, in: shape)
+            .overlay(shape.strokeBorder(isUser ? Color.clear : Color.hudLine, lineWidth: HUDMetrics.hairline))
             if !isUser { Spacer(minLength: 44) }
         }
         .padding(.horizontal, 8)

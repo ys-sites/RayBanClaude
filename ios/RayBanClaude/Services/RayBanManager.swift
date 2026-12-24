@@ -73,6 +73,8 @@ final class RayBanManager: NSObject, ObservableObject, FrameSource {
     @Published private(set) var motionActive = false
     @Published private(set) var hasActiveDevice: Bool = false
     @Published private(set) var isRegistered: Bool = false
+    /// The Meta AI app is open and waiting for "Allow"
+    @Published private(set) var isRegistering = false
     @Published private(set) var registrationLabel: String = "Not registered"
     @Published private(set) var updateHint: String?
 
@@ -141,6 +143,18 @@ final class RayBanManager: NSObject, ObservableObject, FrameSource {
     var diagnosticReport: String {
         "SDK=\(WearablesSupport.isConfigured ? "configured" : "unavailable"); registration=\(isRegistered ? "registered" : "unregistered"); detected=\(hasActiveDevice); link=\(glassesConnected ? "connected" : "disconnected"); permission=\(cameraPermissionLabel); session=\(deviceSession.map { String(describing: $0.state) } ?? "none"); stream=\(camera.map { String(describing: $0.stream.state) } ?? "none"); status=\(connectionStatus.label); lastFailure=\(lastCaptureFailure.map { String(describing: $0) } ?? "none"); \(AudioSessionManager.shared.diagnosticReport)"
     }
+    /// Why connecting to the Meta AI app failed (shown in the setup screen)
+    @Published private(set) var registrationProblem: String?
+    /// Last decoded video picture – the watchdog restarts a stream that says "streaming" but sends nothing
+    private var lastPictureAt = Date.distantPast
+    private var stallWatchdog: Task<Void, Never>?
+    /// Restarts since the last picture arrived
+    private var stallRestarts = 0
+    private let maxStallRestarts = 3
+    private let stallTimeout: TimeInterval = 8
+    private let stallCheckInterval: UInt64 = 2_000_000_000     // 2 s
+    /// A stream that begins paused gets this long to resume before the user is told what to do
+    private let pausedStartGrace: TimeInterval = 8
     /// Glasses are selected as the image source and ready (camera only starts on demand)
     private var isArmed = false
     /// Released before the app is suspended – don't reopen a session on its own
@@ -274,10 +288,19 @@ final class RayBanManager: NSObject, ObservableObject, FrameSource {
         }
     }
 
+    /// Sample state for screenshots (`-demo`)
+    func loadDemo(linked: Bool) {
+        isRegistered = linked
+        hasActiveDevice = linked
+        batteryLevel = linked ? 82 : nil
+    }
+
     private func updateRegistration(_ state: RegistrationState) {
+        isRegistering = state == .registering
         switch state {
         case .registered:
             isRegistered = true
+            registrationProblem = nil
             registrationLabel = "Registered"
         case .registering:
             isRegistered = false
@@ -296,11 +319,16 @@ final class RayBanManager: NSObject, ObservableObject, FrameSource {
 
     func register() async {
         guard !isRegistered, WearablesSupport.isConfigured else { return }
+        registrationProblem = nil
         do {
             connectionStatus = .connecting
             try await wearables.startRegistration()
         } catch {
-            connectionStatus = .error("Registration failed: \(UserFacingError.message(for: error, fallback: "please try again"))")
+            CameraDiagnostics.shared.log("Registration failed: \(error)")
+            guard error != .alreadyRegistered else { return }
+            let problem = describe(error)
+            registrationProblem = problem
+            connectionStatus = .error(problem)
         }
     }
 
@@ -357,10 +385,16 @@ final class RayBanManager: NSObject, ObservableObject, FrameSource {
     /// Keep the camera on for the live scan. Uses the running camera if there is one (a restart on the
     /// same session can fail, Meta issue #260), otherwise starts at 2 fps (On pause) or 7 fps (Continuous).
     func beginScanning(detector: PauseDetector, lowFrameRate: Bool = true) async -> Bool {
-        guard isArmed else { return false }
+        lastCaptureFailure = nil
+        guard hingesOpen != false else {
+            lastCaptureFailure = .hingesClosed
+            return false
+        }
+        if !isArmed { try? start() }
         scanning = true
         scanLowFrameRate = lowFrameRate
         motionFailed = false
+        stallRestarts = 0
         scanTap.set(detector)
         idleStopTask?.cancel()
         var running = isRunning
@@ -384,7 +418,7 @@ final class RayBanManager: NSObject, ObservableObject, FrameSource {
 
     /// While scanning: restart the camera if it went away (e.g. after a short pause)
     func keepScanCameraAlive() {
-        guard scanning, !isRunning, !sessionPaused else { return }
+        guard scanning, !isRunning, !sessionPaused, stallRestarts <= maxStallRestarts else { return }
         prepareCapture()
     }
 
@@ -592,7 +626,8 @@ final class RayBanManager: NSObject, ObservableObject, FrameSource {
         // The glasses are busy with another app: rebuilding hits the same
         // wall — fail fast with the recorded reason instead of waiting out
         // a second long cycle.
-        if lastCaptureFailure == .sessionInUse { return false }
+        // Same for a paused stream: only the wearer can resume it.
+        if lastCaptureFailure == .sessionInUse || lastCaptureFailure == .sessionPausedByMeta { return false }
         print("[Glasses] Camera does not restart on the running session – rebuilding session")
         startTask?.cancel()
         startTask = nil
@@ -604,8 +639,20 @@ final class RayBanManager: NSObject, ObservableObject, FrameSource {
 
     private func waitForStreaming(timeout: TimeInterval) async -> Bool {
         let deadline = Date().addingTimeInterval(timeout)
+        var pausedSince: Date?
         while Date() < deadline {
             if isRunning { return true }
+            // Started while the glasses weren't worn: it resumes when they are put on and tapped
+            if camera?.stream.state == .paused {
+                let since = pausedSince ?? Date()
+                pausedSince = since
+                if Date().timeIntervalSince(since) < pausedStartGrace {
+                    try? await Task.sleep(nanoseconds: pollInterval)
+                    continue
+                }
+                lastCaptureFailure = .sessionPausedByMeta
+                return false
+            }
             // Startup is done, but without a camera or with an error → stop waiting
             if startTask == nil {
                 if camera == nil { return false }
@@ -699,7 +746,8 @@ final class RayBanManager: NSObject, ObservableObject, FrameSource {
             return false
         }
         guard wearables.registrationState == .registered else {
-            connectionStatus = .error("Connect the glasses first: Settings → “Connect glasses via Meta AI”")
+            lastCaptureFailure = .notRegistered
+            connectionStatus = .error("Glasses not linked yet – tap Connect glasses")
             await register()
             return false
         }
@@ -830,6 +878,9 @@ final class RayBanManager: NSObject, ObservableObject, FrameSource {
                 created.statePublisher.listen { [weak self] state in
                     Task { @MainActor [weak self] in self?.handle(sessionState: state, of: created) }
                 }.store(in: sessionTokens)
+                created.errorPublisher.listen { [weak self] error in
+                    Task { @MainActor [weak self] in self?.handle(sessionError: error, of: created) }
+                }.store(in: sessionTokens)
                 try created.start()
                 session = created
                 break
@@ -857,10 +908,22 @@ final class RayBanManager: NSObject, ObservableObject, FrameSource {
         guard let session else { return nil }
         guard await waitUntilStarted(session), deviceSession === session else {
             if Task.isCancelled { return nil }
-            lastCaptureFailure = .sessionFailed("Meta device session did not reach started state before the deadline.")
-            if deviceSession === session {
-                teardown(status: .error("Meta device session did not reach started state before the deadline."))
+            CameraDiagnostics.shared.log("Device session did not start in time, state=\(session.state)")
+            // A reported session error says more than "timed out"
+            if lastCaptureFailure == nil {
+                lastCaptureFailure = .sessionFailed("The glasses didn't answer in time. Put them on, close the Meta AI app and try again.")
             }
+            if deviceSession === session {
+                teardown(status: .error("The glasses didn't answer in time – put them on and close the Meta AI app"))
+            }
+            return nil
+        }
+        if session.state == .paused {
+            // Keep the session: a tap on the touchpad resumes it
+            sessionPaused = true
+            lastCaptureFailure = .sessionPausedByMeta
+            connectionStatus = .error(Self.pausedMessage)
+            observeDevice(session.device)
             return nil
         }
         sessionStartedAt = Date()
@@ -922,23 +985,27 @@ final class RayBanManager: NSObject, ObservableObject, FrameSource {
             }
         }.store(in: streamTokens)
 
-        let isScanStream = scanning
+        // `makeUIImage()` only works for uncompressed frames – these are HEVC, so decode them here
+        let decoder = VideoFrameDecoder()
         stream.videoFramePublisher.listen { [weak self, gate, scanTap] frame in
             let receivedAt = Date()
             // Conversion off the main thread, only the result goes to the UI
-            guard let rawImage = frame.makeUIImage() else { return }
-            let image = Self.applyOrientationOverride(rawImage)
-            scanTap.frame(image)
+            let image = decoder.decode(frame.sampleBuffer).map { Self.applyOrientationOverride($0) }
+            if let image { scanTap.frame(image) }
             // During live scan we consume UIImage directly; skip redundant 1-second JPEG encoding
-            let jpeg = isScanStream ? nil : gate.jpegIfDue(image)
+            let jpeg = scanTap.isActive ? nil : image.flatMap { gate.jpegIfDue($0) }
             Task { @MainActor [weak self] in
                 guard let self, self.camera === cam else { return }
                 // POV recording reads the same stream the AI sees — one camera
                 // session, no competing capture. `frame.sampleBuffer` is the
-                // compressed HEVC frame the recorder passes through untouched.
+                // compressed HEVC frame the recorder passes through untouched –
+                // also when it could not be decoded for the preview.
                 if self.recordingActive {
                     self.onVideoSampleBuffer?(frame.sampleBuffer)
                 }
+                guard let image else { return }
+                self.lastPictureAt = receivedAt
+                self.stallRestarts = 0
                 self.latestScanImage = image
                 self.latestScanImageAt = receivedAt
                 if !self.loggedVideoFrameGeometry {
@@ -1001,9 +1068,12 @@ final class RayBanManager: NSObject, ObservableObject, FrameSource {
         case .streaming:
             isRunning = true
             connectionStatus = .connected
+            if lastCaptureFailure == .sessionPausedByMeta { lastCaptureFailure = nil }
             if scanning { attachMotion() }
+            watchForStall()
         case .paused:
             // Tapped the touchpad once → stream paused; don't restart
+            isRunning = false
             connectionStatus = .error(Self.pausedMessage)
         case .waitingForDevice, .starting, .stopping:
             connectionStatus = .connecting
@@ -1027,8 +1097,56 @@ final class RayBanManager: NSObject, ObservableObject, FrameSource {
             return // Stream keeps running
         }
         let message = describe(error)
-        print("[Glasses] Error: \(message)")
+        CameraDiagnostics.shared.log("DAT stream error=\(error)")
+        switch error {
+        case .hingesClosed: lastCaptureFailure = .hingesClosed
+        case .permissionDenied: lastCaptureFailure = .permissionMissing
+        default: lastCaptureFailure = .unknown(message)
+        }
         failCamera(message)
+    }
+
+    /// The session can stay "started" or end silently after an error – this is the only place that says why
+    private func handle(sessionError error: DeviceSessionError, of session: DeviceSession) {
+        guard deviceSession === session else { return }
+        CameraDiagnostics.shared.log("DAT session error=\(error)")
+        let message = describe(error)
+        switch error {
+        case .deviceNotWorn: lastCaptureFailure = .notWorn
+        case .sessionAlreadyExists: lastCaptureFailure = .sessionInUse
+        case .notRegistered: lastCaptureFailure = .notRegistered
+        default: lastCaptureFailure = .sessionFailed(message)
+        }
+        if !isRunning { connectionStatus = .error(message) }
+    }
+
+    /// The stream can report "streaming" without delivering pictures. Rebuild it then, a limited number of times.
+    private func watchForStall() {
+        stallWatchdog?.cancel()
+        lastPictureAt = Date()
+        stallWatchdog = Task { [weak self, stallCheckInterval, stallTimeout] in
+            while true {
+                try? await Task.sleep(nanoseconds: stallCheckInterval)
+                guard !Task.isCancelled, let self, self.isRunning, self.camera != nil else { return }
+                guard Date().timeIntervalSince(self.lastPictureAt) > stallTimeout else { continue }
+                self.recoverFromStall()
+                return
+            }
+        }
+    }
+
+    private func recoverFromStall() {
+        stallRestarts += 1
+        CameraDiagnostics.shared.log("No pictures for \(Int(stallTimeout)) s although streaming – restart \(stallRestarts)/\(maxStallRestarts)")
+        guard stallRestarts <= maxStallRestarts else {
+            lastCaptureFailure = .noVideo
+            failCamera("The glasses camera sends no pictures – put the glasses in the case briefly, then try again")
+            return
+        }
+        // Rebuild the whole session: a second camera on the same session often stays dead (Meta issue #260)
+        let stillNeeded = scanning || recordingActive || captureInProgress
+        teardown(status: stillNeeded ? .connecting : .standby)
+        if stillNeeded { prepareCapture() }
     }
 
     /// Camera failed: tear down only it (session stays for gestures) – without gestures, everything
@@ -1069,6 +1187,8 @@ final class RayBanManager: NSObject, ObservableObject, FrameSource {
 
     /// Release only the camera – the session (and with it the gestures) stays open
     private func stopCamera(status: FrameSourceStatus) {
+        stallWatchdog?.cancel()
+        stallWatchdog = nil
         resolvePhoto(nil)
         photoRequest.cancel()
         photoTokens.clear()
@@ -1141,6 +1261,7 @@ final class RayBanManager: NSObject, ObservableObject, FrameSource {
         case .started:
             guard sessionPaused else { return }
             sessionPaused = false
+            if lastCaptureFailure == .sessionPausedByMeta { lastCaptureFailure = nil }
             connectionStatus = isRunning ? .connected : .standby
             if gesturesEnabled, inputs == nil { scheduleInputsAttach(to: session, waitForDevice: true) }
         case .stopped:
@@ -1388,8 +1509,20 @@ final class RayBanManager: NSObject, ObservableObject, FrameSource {
         try? await wearables.openDATGlassesAppUpdate()
     }
 
+    private func describe(_ error: RegistrationError) -> String {
+        switch error {
+        case .metaAINotInstalled: return "Install the Meta AI app first and pair your glasses there."
+        case .networkUnavailable: return "No internet connection – connecting the glasses needs it once."
+        case .unauthorized, .configurationInvalid:
+            return "Meta did not allow this app. Turn on Developer Mode in the Meta AI app – since December 2026 Meta also asks for a verified developer account."
+        default: return "Connecting failed – open the Meta AI app once, check that the glasses are connected there, then try again."
+        }
+    }
+
     private func describe(_ error: DeviceSessionError) -> String {
         switch error {
+        case .deviceNotWorn: return "Put the glasses on – the camera only works while you wear them."
+        case .notRegistered: return "Glasses not linked yet – tap Connect glasses."
         case .noEligibleDevice: return "No glasses found. Switch them on, open the temples, connected in the Meta AI app?"
         case .sessionAlreadyExists: return "The glasses are already in use by another app."
         case .thermalCritical, .thermalEmergency: return "Glasses too warm – let them cool down briefly."
@@ -1434,6 +1567,9 @@ final class ScanTap: @unchecked Sendable {
         lock.lock(); defer { lock.unlock() }
         return detector
     }
+
+    /// A live scan is receiving the frames
+    var isActive: Bool { current != nil }
 
     func frame(_ image: UIImage) { current?.receiveFrame(image) }
 

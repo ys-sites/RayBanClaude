@@ -1,82 +1,6 @@
 import SwiftUI
 import UIKit
 
-// MARK: - Start/stop bar on the main screen (only in Thrift mode)
-
-struct ThriftScanBar: View {
-    @ObservedObject var viewModel: SessionViewModel
-    @ObservedObject var scanner: ThriftScanner
-    @ObservedObject var modeManager: ModeManager
-    @ObservedObject var priceStore: PriceDataStore
-
-    private let green = Color(rgb: 0x16A34A)
-
-    var body: some View {
-        if modeManager.activeMode.id == VisionMode.thrift.id {
-            HStack(spacing: 10) {
-                Button {
-                    UIImpactFeedbackGenerator(style: .medium).impactOccurred()
-                    if scanner.isScanning { viewModel.stopThriftScan() } else { viewModel.startThriftScan() }
-                } label: {
-                    Label(scanner.isScanning ? "Stop scan" : "Start scan",
-                          systemImage: scanner.isScanning ? "stop.fill" : "viewfinder")
-                        .font(.hudMono(12, weight: .semibold))
-                        .textCase(.uppercase)
-                        .foregroundStyle(scanner.isScanning ? Color.hudBad : green)
-                        .padding(.horizontal, 12)
-                        .padding(.vertical, 7)
-                        .hudPanel(border: (scanner.isScanning ? Color.hudBad : green).opacity(0.7),
-                                  tint: scanner.isScanning ? .hudBad : green)
-                }
-                .buttonStyle(.plain)
-                .accessibilityLabel(scanner.isScanning ? "Stop thrift scanning" : "Start thrift scanning")
-
-                if scanner.isScanning {
-                    ScanningIndicator(color: green)
-                    VStack(alignment: .leading, spacing: 1) {
-                        Text("Scanning")
-                            .font(.hudMono(11, weight: .semibold))
-                            .textCase(.uppercase)
-                            .foregroundStyle(green)
-                        Text(ThriftFormat.scanLine(scanner, lookups: priceStore.totalLookups))
-                            .font(.hudMono(10))
-                            .foregroundStyle(Color.hudMuted)
-                            .monospacedDigit()
-                    }
-                } else {
-                    Text("Say \"start thrift mode\" or tap to scan the rack")
-                        .font(.hudMono(10))
-                        .foregroundStyle(Color.hudMuted)
-                        .lineLimit(2)
-                }
-                Spacer(minLength: 0)
-            }
-            .padding(.horizontal, 16)
-            .padding(.top, 6)
-        }
-    }
-}
-
-/// Pulsing dot while the live scan runs (static with "Reduce Motion")
-private struct ScanningIndicator: View {
-    let color: Color
-    @Environment(\.accessibilityReduceMotion) private var reduceMotion
-    @State private var pulse = false
-
-    var body: some View {
-        Circle()
-            .fill(color)
-            .frame(width: 9, height: 9)
-            .shadow(color: color, radius: pulse ? 7 : 2)
-            .opacity(pulse ? 1 : 0.55)
-            .onAppear {
-                guard !reduceMotion else { return }
-                withAnimation(.easeInOut(duration: 0.8).repeatForever(autoreverses: true)) { pulse = true }
-            }
-            .accessibilityHidden(true)
-    }
-}
-
 enum ThriftFormat {
     @MainActor
     static func scanLine(_ scanner: ThriftScanner, lookups: Int = 0) -> String {
@@ -96,7 +20,7 @@ struct ThriftSettingsSection: View {
             Stepper(value: $store.settings.minResale, in: ThriftSettings.minResaleRange, step: 5) {
                 LabeledContent("Minimum resale", value: "\(priceStore.settings.marketplace.currencySymbol)\(store.settings.minResale)")
             }
-            // Sizes are edited in Settings → Stylist → Style profile (one place for both modes)
+            // Sizes are edited in the style profile (one place for both modes)
             LabeledContent("Your sizes", value: store.settings.sizesText ?? "Set in Style profile")
             Picker("Resale platform", selection: $store.settings.platform) {
                 ForEach(ResalePlatform.allCases) { Text($0.label).tag($0) }
@@ -121,20 +45,10 @@ struct ThriftSettingsSection: View {
             HUDLabel("Thrift")
         } footer: {
             Text("""
-            Live scan (Thrift mode, glasses only, needs your Claude API key under No PC): the glasses camera stays on at a low frame rate. \
-            When you stop on an item, one frame goes to Claude Haiku – it speaks only for a flagged brand worth at least the minimum resale. \
-            Sizes add "your size" / "not your size". Scanning stops after 30 minutes, when you fold or take off the glasses, or at the cost limit. \
-            Prices are rough US-dollar estimates, not appraisals.
+            While you thrift, the glasses camera takes two pictures a second. When you pause on a piece, one picture goes to \
+            Claude. Jarvis speaks up for pieces that look great or are worth at least your minimum. Scanning stops after \
+            30 minutes, when you take off or fold the glasses, or at the cost limit. Prices are rough estimates.
             """)
-        }
-    }
-
-    private func sizeField(_ label: String, text: Binding<String>, placeholder: String) -> some View {
-        LabeledContent("Your size: \(label)") {
-            TextField(placeholder, text: text)
-                .multilineTextAlignment(.trailing)
-                .textInputAutocapitalization(.characters)
-                .autocorrectionDisabled()
         }
     }
 }

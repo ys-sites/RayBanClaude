@@ -14,7 +14,7 @@ configFiles:
 packages:
   meta-wearables-dat-ios:
     url: https://github.com/facebook/meta-wearables-dat-ios
-    from: "1.0.1"        # officially supports Ray-Ban Meta Gen 1 and Gen 2
+    exactVersion: "1.2.0" # needs Meta AI app V302+ and glasses V130+; pinned so a build never changes the SDK by itself
   FluidAudio:
     # Kokoro-82M text-to-speech on the iPhone (CoreML). The model is NOT bundled –
     # the app downloads it on first use (Settings → Voice), so the IPA stays small.
@@ -46,8 +46,8 @@ targets:
         GENERATE_INFOPLIST_FILE: NO
         PRODUCT_BUNDLE_IDENTIFIER: $(RAYBANCLAUDE_BUNDLE_ID)
         PRODUCT_NAME: RayBanClaude
-        MARKETING_VERSION: "2.13.0"
-        CURRENT_PROJECT_VERSION: "25"
+        MARKETING_VERSION: "3.0.0"
+        CURRENT_PROJECT_VERSION: "26"
         SWIFT_VERSION: "5.0"
         TARGETED_DEVICE_FAMILY: "1"
         ASSETCATALOG_COMPILER_APPICON_NAME: AppIcon

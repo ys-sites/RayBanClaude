@@ -260,16 +260,37 @@ enum ThriftCommand: Equatable {
     case start, stop, goodCall, badCall, saveThat, boughtIt, priceCheck
 
     private static let maxWords = 6
-    private static let stopPhrases = ["stop thrift", "stop scanning", "thrift mode off", "end thrift", "exit thrift", "turn off thrift"]
-    private static let startPhrases = ["start thrift", "start scanning", "thrift mode on", "begin scanning", "turn on thrift"]
+    /// Polite words around a command – they don't count towards its length
+    private static let fillers: Set<String> = ["i", "m", "im", "re", "time", "hey", "jarvis", "claude", "please", "sir", "okay", "ok", "can", "could",
+                                               "you", "we", "lets", "let", "s", "us", "now", "for", "me", "the", "my", "a", "mode", "just"]
+    /// "drifting" is how the speech recognizer often hears "thrifting"
+    private static let thriftWords: Set<String> = ["thrift", "thrifts", "thrifting", "thrifted", "thrifty", "drifting", "scan", "scanning"]
+    private static let startWords: Set<String> = ["start", "begin", "go", "on", "resume", "continue", "restart"]
+    private static let stopWords: Set<String> = ["stop", "end", "exit", "off", "finish", "finished", "done", "quit", "pause", "cancel"]
+    /// A question or a negation is not a command ("should I start thrifting?", "don't stop scanning")
+    private static let notACommand: Set<String> = ["should", "what", "when", "where", "why", "how", "which", "who", "did", "does",
+                                                   "is", "are", "was", "if", "don", "dont", "not", "never", "t"]
+
+    /// Start/stop in any natural wording: "start thrifting", "let's go thrifting", "turn thrift mode off".
+    /// Everything apart from fillers must belong to the command, so other sentences still go to Claude.
+    private static func parseStartStop(_ words: [String]) -> ThriftCommand? {
+        guard !words.contains(where: notACommand.contains), words.contains(where: thriftWords.contains) else { return nil }
+        let core = words.filter { !fillers.contains($0) && !thriftWords.contains($0) && $0 != "turn" }
+        if core.isEmpty {
+            // "let's thrift" / "thrifting please" – but a lone "scan" is too little to go by
+            return words.contains { $0.hasPrefix("thrift") } ? .start : nil
+        }
+        if core.allSatisfy(stopWords.contains) { return .stop }
+        if core.allSatisfy(startWords.contains) { return .start }
+        return nil
+    }
 
     static func parse(_ text: String) -> ThriftCommand? {
         let words = text.lowercased().components(separatedBy: CharacterSet.letters.inverted).filter { !$0.isEmpty }
+        if let command = parseStartStop(words) { return command }
         guard !words.isEmpty, words.count <= maxWords else { return nil }
         let phrase = " " + words.joined(separator: " ") + " "
         func has(_ options: [String]) -> Bool { options.contains { phrase.contains(" \($0) ") } }
-        if has(stopPhrases) { return .stop }
-        if has(startPhrases) { return .start }
         if has(["good call"]) { return .goodCall }
         if has(["bad call"]) { return .badCall }
         if has(["i bought it", "bought it", "bought this", "i bought this"]) { return .boughtIt }
@@ -290,6 +311,11 @@ struct ThriftScanResult: Equatable {
     var tagPrice: Double? = nil
     var conditionWarning: String = ""
     var say: String
+    /// How good it looks as clothing, 0–1 (independent of resale value)
+    var style: Double = 0
+    var color: String = ""
+    /// Describes a good-looking piece, continues "Hey sir, I spotted this …"
+    var look: String = ""
 
     /// Middle of "about $X-Y" (or the single number), nil if there is none
     var resaleEstimate: Double? {
@@ -302,6 +328,22 @@ struct ThriftScanResult: Equatable {
         "\(brand)|\(item)".lowercased().components(separatedBy: CharacterSet.alphanumerics.inverted).joined()
     }
 
+    /// Same for pieces announced for their looks (often without a brand)
+    var styleKey: String {
+        "style\(color)\(item)".lowercased().components(separatedBy: CharacterSet.alphanumerics.inverted).joined()
+    }
+
+    private static let spoilers = ["fake", "hole", "stain", "torn", "rip", "broken", "crumbling"]
+
+    /// Good enough to mention for its looks alone
+    var isStandoutStyle: Bool {
+        let warning = conditionWarning.lowercased()
+        return style >= Self.standoutStyle && !item.isEmpty && !look.isEmpty
+            && !Self.spoilers.contains { warning.contains($0) }
+    }
+
+    private static let standoutStyle = 0.8
+
     /// Parses the model's reply; tolerates text around the JSON object. Nil = not parseable.
     static func parse(_ text: String) -> ThriftScanResult? {
         guard let start = text.firstIndex(of: "{"), let end = text.lastIndex(of: "}"), start < end,
@@ -310,6 +352,8 @@ struct ThriftScanResult: Equatable {
               let hit = json["hit"] as? Bool else { return nil }
         let confidence = (json["confidence"] as? NSNumber)?.doubleValue ?? Double(json["confidence"] as? String ?? "") ?? 0
         let tagPrice = (json["tag_price"] as? NSNumber)?.doubleValue ?? Double(json["tag_price"] as? String ?? "")
+        let style = (json["style"] as? NSNumber)?.doubleValue ?? Double(json["style"] as? String ?? "") ?? 0
+        let look = (json["look"] as? String ?? "").trimmingCharacters(in: .whitespacesAndNewlines.union(.punctuationCharacters))
         return ThriftScanResult(
             hit: hit,
             confidence: confidence,
@@ -318,7 +362,10 @@ struct ThriftScanResult: Equatable {
             resale: json["resale"] as? String ?? "",
             tagPrice: tagPrice.flatMap { $0 > 0 ? $0 : nil },
             conditionWarning: (json["warning"] as? String ?? "").trimmingCharacters(in: .whitespacesAndNewlines),
-            say: (json["say"] as? String ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+            say: (json["say"] as? String ?? "").trimmingCharacters(in: .whitespacesAndNewlines),
+            style: min(max(style, 0), 1),
+            color: json["color"] as? String ?? "",
+            look: look
         )
     }
 }
@@ -326,8 +373,8 @@ struct ThriftScanResult: Equatable {
 /// Stateless one-shot scan: no history, no tools, no memory. Fixed cached system prompt + one image.
 struct ThriftScanClient {
     static let model = "claude-haiku-5-5"
-    private static let maxTokens = 150
-    private static let retryMaxTokens = 260
+    private static let maxTokens = 220
+    private static let retryMaxTokens = 360
     private static let endpoint = URL(string: "https://api.anthropic.com/v1/messages")
     private static let imageEdge: CGFloat = 768
     private static let jpegQuality: CGFloat = 0.6
@@ -409,7 +456,7 @@ struct ThriftScanClient {
         let status = (response as? HTTPURLResponse)?.statusCode ?? 0
         guard status == 200, let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else {
             print("[Thrift] Scan HTTP \(status): \(String(data: data, encoding: .utf8)?.prefix(300) ?? "")")
-            throw ScanError.badResponse(status)
+            throw ScanError.badResponse(ScanProblem.status(status, body: data))
         }
         var usage = DirectClaudeClient.Usage()
         usage.add(json["usage"] as? [String: Any])
@@ -438,8 +485,9 @@ struct ThriftScanClient {
 /// stays silent unless a find is worth announcing.
 @MainActor
 final class ThriftScanner: ObservableObject {
-    enum StopReason {
+    enum StopReason: Equatable {
         case user, timeLimit, costLimit, idleTimeout, glassesFolded, glassesOff, cameraUnavailable, modeChanged
+        case problem(ScanProblem)
 
         /// Shown in the transcript
         var note: String {
@@ -447,11 +495,26 @@ final class ThriftScanner: ObservableObject {
             case .user: return "Thrift mode off"
             case .timeLimit: return "Thrift mode off – 30 minutes are up"
             case .costLimit: return "Thrift mode off – session cost limit reached"
-            case .idleTimeout: return "Thrift mode paused – camera released after 60 s without a scan or question"
+            case .idleTimeout: return "Thrift mode paused – camera released after five quiet minutes"
+            case .problem(let problem): return "Thrift mode off – \(problem == .badKey ? "Claude did not accept the API key" : "the Claude account has no credit left")"
             case .glassesFolded: return "Thrift mode off – glasses folded"
             case .glassesOff: return "Thrift mode off – glasses taken off"
             case .cameraUnavailable: return "Thrift mode off – glasses camera not available"
             case .modeChanged: return "Thrift mode off – switched to another mode"
+            }
+        }
+
+        /// Spoken when the scan ends – the user has the phone in the pocket, so the reason must be heard
+        var spoken: String {
+            switch self {
+            case .user, .modeChanged: return "Thrift mode off."
+            case .timeLimit: return "We've been at it for half an hour, sir, so I'm resting the camera. Say start thrifting to go on."
+            case .costLimit: return "We've reached the spending limit for this trip, sir. Thrift mode is off."
+            case .idleTimeout: return "Nothing new for five minutes, sir, so I'm resting the camera. Say start thrifting to go on."
+            case .glassesFolded: return "Glasses folded. Thrift mode off."
+            case .glassesOff: return "Glasses off. Thrift mode off."
+            case .cameraUnavailable: return "I've lost the glasses camera, sir. Say start thrifting to try again."
+            case .problem(let problem): return problem.spoken
             }
         }
     }
@@ -490,6 +553,14 @@ final class ThriftScanner: ObservableObject {
     var marketplace: () -> PriceMarketplace = { .ebayCA }
     var budgetPerItem: () -> Int = { 0 }
     var apiKey: () -> String = { "" }
+    /// "Sir, " – how Jarvis addresses the user
+    var addressPrefix: () -> String = { "Sir, " }
+    /// Short description of what the user likes to wear ("" = unknown)
+    var taste: () -> String = { "" }
+    /// Runs on every tick (4× per second), e.g. to speak finds that had to wait
+    var onTick: (() -> Void)?
+    /// Scanning goes on, but the user should know (offline, Claude busy)
+    var onProblem: ((ScanProblem) -> Void)?
     var lookupPrice: ((String, String, String, UIImage) async -> PriceLookupBundle)?
     var identifyWithVision: ((UIImage) async -> VisionWebHints?)?
     var matchLiked: ((UIImage) async -> LikedMatch?)?
@@ -510,14 +581,22 @@ final class ThriftScanner: ObservableObject {
     private var busy = false
     private var announced: [String: Date] = [:]
     private var cameraMissingSince: Date?
+    private var problems = ScanProblemTracker()
+    private var findCount = 0
+    private var lastStyleFindAt = Date.distantPast
+    /// The prompt is cached by the API, so it stays the same for the whole scan
+    private var tasteForPrompt = ""
 
     private let tickInterval: UInt64 = 250_000_000        // 0.25 s
     private let pauseNeeded: TimeInterval = 0.8
     private let minRequestGap: TimeInterval = 2.5
     private let maxDuration: TimeInterval = 30 * 60
-    /// Release the glasses camera stream after 60 s without a scan or question to save battery
-    private let idleReleaseWindow: TimeInterval = 60
+    /// Release the glasses camera after this long without a new item or question. One minute was too short:
+    /// walking to the next aisle already ended the scan.
+    private let idleReleaseWindow: TimeInterval = 5 * 60
     private let repeatWindow: TimeInterval = 120
+    /// Pieces that only look good are mentioned less often than real finds
+    private let styleFindGap: TimeInterval = 20
     private let minConfidence = 0.7
     /// Below this average brightness (0–255) the frame is too dark
     private let minBrightness = 30.0
@@ -544,6 +623,10 @@ final class ThriftScanner: ObservableObject {
         lastScan = nil
         announced = [:]
         cameraMissingSince = nil
+        busy = false
+        problems = ScanProblemTracker()
+        lastStyleFindAt = .distantPast
+        tasteForPrompt = taste()
         sharpnessWindow.reset()
         detector.reset()
         loop = Task { [weak self, tickInterval] in
@@ -552,6 +635,12 @@ final class ThriftScanner: ObservableObject {
                 self?.tick()
             }
         }
+    }
+
+    /// Looks like a running scan, for screenshots (`-demo`)
+    func loadDemo(scans: Int) {
+        isScanning = true
+        scanCount = scans
     }
 
     func stop(_ reason: StopReason) {
@@ -580,6 +669,7 @@ final class ThriftScanner: ObservableObject {
 
     private func tick() {
         guard isScanning else { return }
+        onTick?()
         let wallNow = Date()
         if wallNow.timeIntervalSince(startedAt) >= maxDuration {
             stop(.timeLimit)
@@ -615,14 +705,18 @@ final class ThriftScanner: ObservableObject {
         busy = true
         let current = self.settings()
         let market = self.marketplace()
-        let prompt = current.scanPrompt(marketplace: market)
+        let prompt = current.scanPrompt(marketplace: market, taste: tasteForPrompt)
         let key = self.apiKey()
         let matcher = BrandMatcher(flags: current.flagBrands.map(\.name), skips: current.skipBrands.map(\.name))
         Task { [weak self] in
             guard let self else { return }
             let rollDegrees = self.detector.currentHeadRollDegrees()
             // Privacy: fail safely – skip this tick when the frame cannot be privacy-checked
-            guard let image = PrivacyImageProcessor.sanitizeForStorageOrNil(image) else { return }
+            guard let image = PrivacyImageProcessor.sanitizeForStorageOrNil(image) else {
+                self.busy = false
+                CameraDiagnostics.shared.log("Thrift frame skipped: privacy check failed")
+                return
+            }
             let eyeLevel = ImageTools.prepareEyeLevel(image, mode: .rack, headRollDegrees: rollDegrees)
             // 1. Free on-device Apple Vision OCR gate on the calibrated eye-level gaze window first
             let gazeCrop = eyeLevel.cropped
@@ -656,6 +750,7 @@ final class ThriftScanner: ObservableObject {
                 var result = cropResult
                 self.usage.add(firstUsage)
                 self.onClaudeUsage?(firstUsage)
+                self.problems.succeeded()
 
                 // Fall back to full frame ONLY if the gaze crop found nothing
                 let cropEmpty = result.map { !$0.hit && $0.item.isEmpty } ?? true
@@ -697,8 +792,11 @@ final class ThriftScanner: ObservableObject {
                 }
                 self.checkCostLimit()
             } catch {
-                print("[Thrift] Scan failed: \(error)")
+                CameraDiagnostics.shared.log("Thrift scan failed: \(error)")
                 self.busy = false
+                guard self.isScanning, let problem = ScanProblem(error: error),
+                      let report = self.problems.failed(problem) else { return }
+                if report.isFatal { self.stop(.problem(report)) } else { self.onProblem?(report) }
             }
         }
     }
@@ -706,26 +804,58 @@ final class ThriftScanner: ObservableObject {
     private func evaluate(_ rawResult: ThriftScanResult, photo: UIImage, eyeLevelCapture: GazeCropResult,
                           usedFallback: Bool, detectedSize: String,
                           settings: ThriftSettings, marketplace: PriceMarketplace) async {
-        var result = rawResult
+        let scan = Hit(result: rawResult, photo: photo, date: Date(), eyeLevelCapture: eyeLevelCapture, usedFullFrameFallback: usedFallback)
+        lastScan = scan
+        guard !rawResult.item.isEmpty, !settings.isSkipBrand(rawResult.brand) else { return }
+        // Worth money first; otherwise it may still be a piece that simply looks great
+        if await announceResaleFind(scan, detectedSize: detectedSize, settings: settings, marketplace: marketplace) { return }
+        if isScanning, settings.announceStyle { announceStyleFind(scan) }
+    }
+
+    private func recentlyAnnounced(_ key: String) -> Bool {
+        announced[key].map { Date().timeIntervalSince($0) < repeatWindow } ?? false
+    }
+
+    /// "Hey sir, I spotted this washed green band tee, lovely worn-in colour."
+    private func announceStyleFind(_ seen: Hit) {
+        var result = seen.result
+        guard result.isStandoutStyle, !recentlyAnnounced(result.styleKey), !recentlyAnnounced(result.key),
+              Date().timeIntervalSince(lastStyleFindAt) >= styleFindGap else { return }
+        result.say = FindLead.text(address: addressPrefix(), item: result.item, index: findCount) + result.look + "."
+        if let tag = result.tagPrice { result.say += " Tagged at \(Int(tag.rounded())) dollars." }
+        findCount += 1
+        lastStyleFindAt = Date()
+        announced[result.styleKey] = Date()
+        announced[result.key] = Date()
+        let hit = Hit(result: result, photo: seen.photo, date: Date(), eyeLevelCapture: seen.eyeLevelCapture,
+                      usedFullFrameFallback: seen.usedFullFrameFallback)
+        lastHit = hit
+        lastScan = hit
+        onHit?(result, nil)
+    }
+
+    /// - Returns: true if it was announced now or a moment ago
+    private func announceResaleFind(_ seen: Hit, detectedSize: String, settings: ThriftSettings,
+                                    marketplace: PriceMarketplace) async -> Bool {
+        var result = seen.result
+        let photo = seen.photo
+        var scan = seen
         let liked = await matchLiked?(photo)
         let effectiveConfidence = liked != nil ? min(1.0, result.confidence + 0.12) : result.confidence
         let claudeRange = PriceVerdict.parseRange(result.resale)
-        var scan = Hit(result: result, photo: photo, date: Date(), eyeLevelCapture: eyeLevelCapture, usedFullFrameFallback: usedFallback)
-        lastScan = scan
 
-        guard (result.hit || liked != nil), effectiveConfidence >= minConfidence,
-              !result.item.isEmpty, !settings.isSkipBrand(result.brand) else { return }
+        guard (result.hit || liked != nil), effectiveConfidence >= minConfidence else { return false }
         // Skip price lookup if Claude's estimate is clearly below minimum resale
-        if let range = claudeRange, range.high < Double(settings.minResale), liked == nil { return }
-        if let est = result.resaleEstimate, est < Double(settings.minResale), liked == nil { return }
-        if let previous = announced[result.key], Date().timeIntervalSince(previous) < repeatWindow { return }
+        if let range = claudeRange, range.high < Double(settings.minResale), liked == nil { return false }
+        if let est = result.resaleEstimate, est < Double(settings.minResale), liked == nil { return false }
+        if recentlyAnnounced(result.key) { return true }
 
         // Real price data lookup (eBay Browse + SoldFetch, cached 7 days per brand+item+size, 4s timeout)
         let bundle = (lookupPrice != nil && !result.brand.isEmpty)
             ? await lookupPrice!(result.brand, result.item, detectedSize, photo)
             : PriceLookupBundle()
 
-        guard isScanning else { return }
+        guard isScanning else { return false }
 
         let verdict = PriceVerdict.evaluate(PriceVerdict.Input(
             brand: result.brand,
@@ -746,19 +876,22 @@ final class ThriftScanner: ObservableObject {
         scan.verdictReason = verdict.reason
         lastScan = scan
 
-        guard verdict.call != .skip else { return }
+        guard verdict.call != .skip else { return false }
 
         result.resale = verdict.evidence.displayRange
         result.say = verdict.spokenLine(
+            prefix: FindLead.text(address: addressPrefix(), item: result.item, index: findCount),
             brand: result.brand,
             item: result.item,
             likedHint: liked?.spokenHint
         )
         scan = Hit(result: result, photo: photo, date: Date(), evidence: verdict.evidence, verdictReason: verdict.reason,
-                   eyeLevelCapture: eyeLevelCapture, usedFullFrameFallback: usedFallback)
+                   eyeLevelCapture: seen.eyeLevelCapture, usedFullFrameFallback: seen.usedFullFrameFallback)
+        findCount += 1
         announced[result.key] = Date()
         lastHit = scan
         lastScan = scan
         onHit?(result, verdict.evidence)
+        return true
     }
 }

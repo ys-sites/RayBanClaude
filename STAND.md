@@ -1,4 +1,4 @@
-# Status: RayBan Claude (updated 2026-12-04)
+# Status: RayBan Claude (updated 2026-12-23)
 
 ## What it is
 Turns Ray-Ban Meta (Gen 2) or the iPhone into Jarvis — Claude's eyes and ears in a calm butler persona ("Hey Jarvis", with "Hey Claude" kept as a fallback). The iPhone app talks over Wi-Fi or Tailscale to Claude Code (Claude subscription) on the Windows PC, or runs standalone in No PC mode directly via the Anthropic Messages API. Forked at `ys-sites/RayBanClaude` (originally adapted from `diegohosilver/RayBanClaude` / `mrdulasolutions/visionclaude`).
@@ -131,6 +131,15 @@ Custom JARVIS Voice Upgrade (branch `jarvis-voice`, built on `condition`, 04.12.
 - English-only UI: `CFBundleDevelopmentRegion` is `en` (was `de` from the German upstream, which made SDK errors appear in German); user-facing errors go through `UserFacingError` so a non-English system/SDK error text is replaced by a fixed English message.
 - Chat captures only claim "eye level ✓" when the calibration is verified (`calibratedAt` set by a completed calibration run); the stored "Sent" image is the exact JPEG sent to Claude.
 - Still to verify on real glasses: connected/disconnected/asleep camera, capture failure, reconnect during a request, wide/close-up cropping, QR calibration, keyboard layout. Pushes to this branch do not trigger the "Build iOS app" workflow — dispatch it manually (Actions → Build iOS app → Run workflow → `camera-calibration`).
+
+## v3.0.0 — works out of the box, new look (branch `jarvis-simple`, Dec 2026, build 26)
+- **Glasses picture:** the app streams HEVC (`.hvc1`), which the Meta SDK's `makeUIImage()` cannot decode, so live view, scanners and silent photos never received a frame. `VideoFrameDecoder.swift` decodes with VideoToolbox. Session errors are now read, a stream without pictures is restarted (max 3 times), Meta DAT SDK 1.2.0.
+- **"Hey Jarvis, start thrifting":** natural start/stop wording, a failed privacy check no longer freezes the scan, 5 min idle limit, talk nearby only delays a find, API problems are spoken. Jarvis also points out good-looking pieces without resale value (switch in Settings). Finds: voice, haptic, home screen, lock-screen notification in the background. A live scan is not saved as a video; "record video" stays separate.
+- **UI:** four tabs (Home, Finds, Chat, Settings), burgundy on pale pink, Outfit headings (OFL), light only. Tokens in `HUDStyle.swift`, building blocks in `Kit.swift`.
+- **Guided glasses page** (`GlassesSetupView.swift`, logic in `GlassesSetup.swift`): Claude key (checked against `/v1/models`), microphone, link, wear, test picture. Settings cut to the essentials; everything else is under Advanced.
+- **Only the user can do:** Meta developer verification (required for Developer Mode since 2026-12-09), Developer Mode in Meta AI V302+, glasses software V130+ (V129 ends the camera when the hands-free microphone opens).
+- **To verify on real glasses:** test picture, a 10-minute thrift scan, whether Jarvis is audible while the camera streams (Meta issues #256, #358), pocket mode.
+- Screenshots of every screen: Actions → iOS screenshots (`-demo…` arguments in `DemoMode.swift`).
 
 ## Important info
 - Tests/build: `cd channel && bun test` · `cd server && npm run build` · iOS via `ios-build.yml` (XcodeGen from `ios/project.yml`).

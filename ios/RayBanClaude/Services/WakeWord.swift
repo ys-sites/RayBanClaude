@@ -22,7 +22,8 @@ enum WakeWord {
     ]
 
     /// Helps the speech recognizer spell these words correctly
-    static let contextualStrings = ["Hey Jarvis", "Jarvis", "Hey Claude", "Claude"]
+    static let contextualStrings = ["Hey Jarvis", "Jarvis", "Hey Claude", "Claude",
+                                    "start thrifting", "stop thrifting", "thrift mode"]
 
     /// Display text in the app
     static let displayName = "“Hey Jarvis”"
